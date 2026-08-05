@@ -38,6 +38,7 @@ pico_sdk_init()
 add_executable(pico_synthesizer
         pico_synthesizer.c
         audio_i2s.c
+        synth_pitch.c
         waveforms.c
 )
 

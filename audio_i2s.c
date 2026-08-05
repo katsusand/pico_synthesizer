@@ -13,6 +13,7 @@
 
 #include "i2s_tx.pio.h"
 #include "synth_config.h"
+#include "synth_pitch.h"
 #include "waveforms.h"
 
 #define I2S_BITS_PER_CHANNEL 16u
@@ -33,9 +34,10 @@ static int dma_channels[2];
 static uint32_t dma_buffers[2][I2S_DMA_FRAMES];
 
 static uint32_t phase;
-static uint32_t phase_increment;
+static volatile uint32_t phase_increment;
 static int32_t test_tone_gain_q15;
 static volatile bool test_tone_enabled;
+static volatile uint8_t test_tone_note = TEST_TONE_INITIAL_NOTE;
 static volatile uint32_t dma_interrupt_count;
 static volatile uint32_t underrun_count;
 static volatile uint32_t rendered_sample_frames;
@@ -156,10 +158,7 @@ void audio_i2s_init(void) {
 
     phase = 0;
     test_tone_gain_q15 = 0;
-    phase_increment = (uint32_t)((
-        ((uint64_t)TEST_TONE_FREQUENCY_MILLIHZ << 32) +
-        ((uint64_t)SYNTH_SAMPLE_RATE_HZ * 1000u / 2u)) /
-        ((uint64_t)SYNTH_SAMPLE_RATE_HZ * 1000u));
+    phase_increment = synth_midi_note_to_phase_increment(test_tone_note);
 
     audio_sm = pio_claim_unused_sm(audio_pio, true);
     const uint offset = pio_add_program(audio_pio, &i2s_tx_program);
@@ -207,6 +206,15 @@ void audio_i2s_set_test_tone_enabled(bool enabled) {
     test_tone_enabled = enabled;
 }
 
+void audio_i2s_set_test_tone_note(uint8_t midi_note) {
+    if (midi_note >= SYNTH_MIDI_NOTE_COUNT) {
+        midi_note = SYNTH_MIDI_NOTE_COUNT - 1u;
+    }
+
+    phase_increment = synth_midi_note_to_phase_increment(midi_note);
+    test_tone_note = midi_note;
+}
+
 audio_i2s_status_t audio_i2s_get_status(void) {
     const uint32_t interrupt_state = save_and_disable_interrupts();
     const audio_i2s_status_t status = {
@@ -215,6 +223,7 @@ audio_i2s_status_t audio_i2s_get_status(void) {
         .sample_frames = rendered_sample_frames,
         .pio_clock_hz = actual_pio_clock_hz,
         .test_tone_enabled = test_tone_enabled,
+        .test_tone_note = test_tone_note,
     };
     restore_interrupts(interrupt_state);
     return status;

@@ -12,8 +12,8 @@
 #define I2S_LRCK_PIN                11u
 #define I2S_DATA_PIN                12u
 
-#define TEST_TONE_BUTTON_PIN         15u
-#define TEST_TONE_FREQUENCY_MILLIHZ 440000u
-#define TEST_TONE_RAMP_TIME_MS       5u
+#define TEST_TONE_BUTTON_PIN       15u
+#define TEST_TONE_INITIAL_NOTE     60u
+#define TEST_TONE_RAMP_TIME_MS     5u
 
 #endif
