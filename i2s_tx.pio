@@ -1,0 +1,52 @@
+; 16-bit stereo I2S transmitter for RP2040.
+;
+; One 32-bit TX FIFO word contains the left sample in bits 31..16 and the
+; right sample in bits 15..0. The output shift register shifts MSB first.
+;
+; Side-set bit 0: BCK
+; Side-set bit 1: LRCK (0 = left, 1 = right)
+;
+; I2S changes LRCK while the previous channel's LSB is being transmitted, one
+; bit clock before the next channel's MSB. Each data bit takes two PIO cycles.
+
+.program i2s_tx
+.side_set 2
+
+    set x, 14       side 0b01
+.wrap_target
+left_bits:
+    out pins, 1     side 0b00
+    jmp x-- left_bits side 0b01
+    out pins, 1     side 0b10
+    set x, 14       side 0b11
+right_bits:
+    out pins, 1     side 0b10
+    jmp x-- right_bits side 0b11
+    out pins, 1     side 0b00
+    set x, 14       side 0b01
+.wrap
+
+% c-sdk {
+static inline void i2s_tx_program_init(PIO pio, uint sm, uint offset,
+                                       uint data_pin, uint bck_pin,
+                                       uint16_t clock_divider_int,
+                                       uint8_t clock_divider_frac) {
+    pio_gpio_init(pio, data_pin);
+    pio_gpio_init(pio, bck_pin);
+    pio_gpio_init(pio, bck_pin + 1);
+
+    pio_sm_set_consecutive_pindirs(pio, sm, data_pin, 1, true);
+    pio_sm_set_consecutive_pindirs(pio, sm, bck_pin, 2, true);
+
+    pio_sm_config config = i2s_tx_program_get_default_config(offset);
+    sm_config_set_out_pins(&config, data_pin, 1);
+    sm_config_set_sideset_pins(&config, bck_pin);
+    sm_config_set_out_shift(&config, false, true, 32);
+    sm_config_set_fifo_join(&config, PIO_FIFO_JOIN_TX);
+    sm_config_set_clkdiv_int_frac8(&config,
+                                   clock_divider_int,
+                                   clock_divider_frac);
+
+    pio_sm_init(pio, sm, offset, &config);
+}
+%}
