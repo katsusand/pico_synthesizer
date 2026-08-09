@@ -23,7 +23,7 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 # ====================================================================================
-set(PICO_BOARD pico CACHE STRING "Board type")
+set(PICO_BOARD seeed_xiao_rp2040 CACHE STRING "Board type")
 
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
@@ -38,6 +38,7 @@ pico_sdk_init()
 add_executable(pico_synthesizer
         pico_synthesizer.c
         audio_i2s.c
+        synth_adsr.c
         synth_pitch.c
         waveforms.c
 )
@@ -53,9 +54,10 @@ target_compile_options(pico_synthesizer PRIVATE
 # Generate PIO header
 pico_generate_pio_header(pico_synthesizer ${CMAKE_CURRENT_LIST_DIR}/i2s_tx.pio)
 
-# Modify the below lines to enable/disable output over UART/USB
-pico_enable_stdio_uart(pico_synthesizer 1)
-pico_enable_stdio_usb(pico_synthesizer 0)
+# Keep the hardware UART available for 31.25 kbit/s MIDI. The console uses
+# USB CDC and does not wait for a host connection during stdio_init_all().
+pico_enable_stdio_uart(pico_synthesizer 0)
+pico_enable_stdio_usb(pico_synthesizer 1)
 
 # Add the standard library to the build
 target_link_libraries(pico_synthesizer

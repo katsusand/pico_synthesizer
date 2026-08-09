@@ -12,7 +12,7 @@ RP2040を使用した波形メモリー方式シンセサイザーの初期設�
 
 | 項目 | 初期仕様 |
 | --- | --- |
-| MCU | RP2040 |
+| MCUボード | Seeed Studio XIAO RP2040 + Expansion Base for XIAO |
 | 出力サンプルレート | 32,000 Hz |
 | 音声出力 | ステレオI2S |
 | I2Sサンプル形式 | signed 16bit、左右各1チャンネル |
@@ -31,8 +31,8 @@ RP2040を使用した波形メモリー方式シンセサイザーの初期設�
 | DMAハーフバッファ | 64ステレオフレーム（2ms） |
 | DAC | PCM5102A |
 | 演奏入力 | UART MIDI IN |
-| テスト・制御入力 | UARTコンソールのMMLコマンド |
-| テストトーンボタン | GPIO15、active low |
+| テスト・制御入力 | USB CDCコンソールのMMLコマンド |
+| テストトーンボタン | Expansion Base USER button、XIAO D1 / GPIO27、active low |
 
 フィルター、モジュレーションエフェクト、ディレイ、リバーブは初期仕様に含めない。
 
@@ -118,8 +118,23 @@ typedef struct {
 } synth_voice_t;
 ```
 
-ADSRの設定値は時間単位で受け取り、レンダリング外でサンプルごとの固定小数点増分へ変換する。
-サステインは固定小数点のレベルとして保持する。
+ADSRの設定値は時間単位で受け取り、初期化時にサンプルごとの固定小数点増分へ変換する。
+外部へ渡すレベルとサステイン設定はQ1.15とする。
+内部レベルにはさらに16bitの小数部を持たせ、長いDecayとReleaseでも時間の丸め誤差を抑える。
+
+単音テストで使用する初期値は次のとおり。
+
+| ステージ | 初期値 |
+| --- | ---: |
+| Attack | 20ms |
+| Decay | 180ms |
+| Sustain | 70%（Q1.15で22937） |
+| Release | 300ms |
+
+Attack、Decay、Releaseは出力サンプルごとに更新する。
+Release開始時に現在レベルから300msで0になる増分を一度だけ計算するため、
+AttackまたはDecay途中で解放してもRelease時間が一定になる。
+Release途中の再発音は現在レベルからAttackへ移行し、不連続な音量変更を避ける。
 
 MIDI、MML、直接テストコマンドは共通の発音APIを使用する。
 
@@ -159,10 +174,14 @@ DMAでパック済みステレオフレームをPIO TX FIFOへ連続転送する
 初期GPIO割り当ては次のとおり。
 
 ```c
-#define I2S_BCK_PIN   10
-#define I2S_LRCK_PIN  11
-#define I2S_DATA_PIN  12
+#define I2S_BCK_PIN   2  // XIAO D8 / SD SCK
+#define I2S_LRCK_PIN  3  // XIAO D10 / SD MOSI
+#define I2S_DATA_PIN  4  // XIAO D9 / SD MISO
 ```
+
+Expansion Base上のOLEDとRTCが使用するD4/D5はI2C専用として残す。
+I2Sは使用しないMicroSDスロットのSPI信号へ割り当て、D2 / SD CSをHighに固定する。
+MicroSDカードはスロットへ挿入しない。
 
 32kHz、左右16bitスロットの場合のクロックは次のとおり。
 
@@ -202,33 +221,59 @@ PCM5102Aは16bit I2Sを受信でき、BCKから内部システムクロックを
 ただし音声レンダラーとイベントキューを独立させ、負荷測定後に必要なら
 レンダリングを第2コアへ移せる構造にする。
 
-## 9. UART割り当て
+## 9. UART・USB割り当て
 
-MIDIとコンソールはボーレートが異なるため、2つのハードウェアUARTを分離して使用する。
+XIAO RP2040では、USB CDCをデバッグ・MMLコンソールに使用し、
+ハードウェアUART0を31,250bpsのMIDI専用にする。
+これにより、XIAOの外部ピンに出ていないUART1 RXのGPIO5を必要としない。
 
-| ペリフェラル | GPIO | ボーレート | 用途 |
-| --- | --- | ---: | --- |
-| UART0 TX | GPIO0 | 115200 | デバッグコンソール出力 |
-| UART0 RX | GPIO1 | 115200 | コンソール・MML入力 |
-| UART1 TX | GPIO4 | 未使用・予約 | 将来のMIDI OUT |
-| UART1 RX | GPIO5 | 31250 | MIDI IN |
+| インターフェース | XIAOピン | RP2040 GPIO | ボーレート | 用途 |
+| --- | --- | ---: | ---: | --- |
+| UART0 TX | D6 / TX | GPIO0 | 31250 | 将来のMIDI OUT用に予約 |
+| UART0 RX | D7 / RX | GPIO1 | 31250 | MIDI IN |
+| USB CDC | USB Type-C | GPIO不使用 | - | デバッグ出力・MML入力 |
 
-UART0はPico SDKのstdio UARTとして使用する。
-UART1 TXにはデバッグ文字列を出力しない。
+UART0にはデバッグ文字列を出力しない。USB CDCがホストへ接続されていなくても、
+音声生成を停止したり接続待ちしたりしない構成とする。
+
+### 9.1 XIAO RP2040ピン一覧
+
+| XIAOピン | RP2040 GPIO | 割り当て |
+| --- | ---: | --- |
+| D0 / A0 | GPIO26 | Groveアナログ・デジタル拡張用 |
+| D1 / A1 | GPIO27 | Expansion Base USER button |
+| D2 / A2 | GPIO28 | SD CS、出力High固定 |
+| D3 / A3 | GPIO29 | Expansion Baseブザー用に予約 |
+| D4 / SDA | GPIO6 | OLED・RTC・Grove I2C SDA |
+| D5 / SCL | GPIO7 | OLED・RTC・Grove I2C SCL |
+| D6 / TX | GPIO0 | UART0 TX、将来のMIDI OUT用に予約 |
+| D7 / RX | GPIO1 | UART0 RX、MIDI IN |
+| D8 / SCK | GPIO2 | I2S BCK、SD SCKと共用 |
+| D9 / MISO | GPIO4 | I2S DATA、SD MISOと共用 |
+| D10 / MOSI | GPIO3 | I2S LRCK、SD MOSIと共用 |
+
+I2SのBCKとLRCKには、PIOのside-set要件に合わせて連続するGPIO2とGPIO3を使用する。
+D8とD10はXIAOのシルク上では離れているが、RP2040 GPIOとしては連続している。
+SD CSにはExpansion Base上の4.7kOhmプルアップがあるが、ファームウェアでも
+PIO I2S開始前にD2を出力Highへ設定する。SDとI2Sは同時使用しない。
+
+Expansion Baseの接続根拠:
+
+- [Seeed Studio Expansion Base for XIAO Wiki](https://wiki.seeedstudio.com/ja/Seeeduino-XIAO-Expansion-Board/)
+- [Expansion Base v1.0回路図](https://files.seeedstudio.com/wiki/Seeeduino-XIAO-Expansion-Board/document/Seeeduino%20XIAO%20Expansion%20board_v1.0_SCH_200824.pdf)
 
 標準MIDI DIN入力は電流ループ方式であり、通常はフォトカプラを含む規格に沿った入力回路が必要である。
 MIDI DIN端子をRP2040のGPIOへ直接接続しない。
 
-### 9.1 テストトーンボタン
+### 9.2 テストトーンボタン
 
-GPIO15とGNDの間にモーメンタリースイッチを接続する。
-基板上の10kOhm外付けプルアップを主とし、RP2040の内部プルアップも保険として有効にする。
-基板上のコンデンサでチャタリングを抑えるため、ソフトウェアデバウンスは行わない。
+Expansion BaseのUSER buttonはXIAO D1（GPIO27）とGNDの間に接続されている。
+RP2040の内部プルアップを有効にし、20msのソフトウェアデバウンスを行う。
 
 初期テストコードでは、ボタンを押すたびに
 `C4 D4 E4 F4 G4 A4 B4 C5`の順で音を進め、押している間だけ発音する。
-GPIO15のLowへの変化を押下エッジとして扱い、C5の次はC4へ戻る。
-開始・停止時には5msの固定小数点ゲインランプを適用してクリックを抑える。
+GPIO27の安定したLowへの変化を押下エッジとして扱い、C5の次はC4へ戻る。
+ボタン押下でADSRをAttackへ、解放でReleaseへ移行する。
 将来はボタン押下を`note_on(A4)`、解放を`note_off(A4)`へ置き換える。
 
 ## 10. MIDI
@@ -313,12 +358,13 @@ MMLの解析とスケジューリング負荷は十分に小さい。
 3. DMAダブルバッファとアンダーラン診断を追加する。
 4. 1,024サンプル、32bit位相の1ボイスを実装する。
 5. 線形補間を追加し、音程と波形の連続性を確認する。
-6. 8ボイスのアロケーターとステレオミキサーを追加する。
-7. ADSR、ベロシティ、等電力パン、ボイススティールを追加する。
-8. UART1 MIDI INと共通発音APIを追加する。
-9. UART0コンソールと直接発音・状態確認コマンドを追加する。
-10. 初期MMLパーサーとサンプルクロック基準シーケンサーを追加する。
-11. 8音同時発音時のレンダリング時間とバッファ余裕を測定する。
+6. 単音ADSRを追加する。
+7. 8ボイスのアロケーターとステレオミキサーを追加する。
+8. ベロシティ、等電力パン、ボイススティールを追加する。
+9. UART0 MIDI INと共通発音APIを追加する。
+10. USB CDCコンソールと直接発音・状態確認コマンドを追加する。
+11. 初期MMLパーサーとサンプルクロック基準シーケンサーを追加する。
+12. 8音同時発音時のレンダリング時間とバッファ余裕を測定する。
 
 ## 13. 初期版の完了条件
 

@@ -2,6 +2,30 @@
     "version": "2.0.0",
     "tasks": [
         {
+            "label": "Configure XIAO Debug",
+            "type": "process",
+            "command": "${userHome}/.pico-sdk/cmake/v4.3.4/bin/cmake",
+            "args": ["--preset", "xiao-debug"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Build XIAO Debug",
+            "type": "process",
+            "command": "${userHome}/.pico-sdk/cmake/v4.3.4/bin/cmake",
+            "args": ["--build", "--preset", "xiao-debug"],
+            "dependsOn": "Configure XIAO Debug",
+            "dependsOrder": "sequence",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            },
+            "problemMatcher": "$gcc"
+        },
+        {
             "label": "Compile Project",
             "type": "process",
             "isBuildCommand": true,

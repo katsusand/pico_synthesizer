@@ -1,0 +1,47 @@
+{
+    "version": 3,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 21,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "xiao-base",
+            "hidden": true,
+            "generator": "Ninja",
+            "cacheVariables": {
+                "PICO_BOARD": "seeed_xiao_rp2040"
+            }
+        },
+        {
+            "name": "xiao-debug",
+            "displayName": "XIAO RP2040 Debug",
+            "inherits": "xiao-base",
+            "binaryDir": "${sourceDir}/build/debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "PICO_DEOPTIMIZED_DEBUG": "0"
+            }
+        },
+        {
+            "name": "xiao-release",
+            "displayName": "XIAO RP2040 Release",
+            "inherits": "xiao-base",
+            "binaryDir": "${sourceDir}/build/release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "xiao-debug",
+            "configurePreset": "xiao-debug"
+        },
+        {
+            "name": "xiao-release",
+            "configurePreset": "xiao-release"
+        }
+    ]
+}

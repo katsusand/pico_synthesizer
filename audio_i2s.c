@@ -12,6 +12,7 @@
 #include "pico/stdlib.h"
 
 #include "i2s_tx.pio.h"
+#include "synth_adsr.h"
 #include "synth_config.h"
 #include "synth_pitch.h"
 #include "waveforms.h"
@@ -21,12 +22,6 @@
 #define I2S_PIO_CYCLES_PER_BIT 2u
 #define I2S_PIO_CYCLES_PER_FRAME \
     (I2S_BITS_PER_CHANNEL * I2S_CHANNEL_COUNT * I2S_PIO_CYCLES_PER_BIT)
-#define TEST_TONE_GAIN_MAX_Q15 32767
-#define TEST_TONE_RAMP_SAMPLES \
-    ((SYNTH_SAMPLE_RATE_HZ * TEST_TONE_RAMP_TIME_MS + 999u) / 1000u)
-#define TEST_TONE_GAIN_STEP_Q15 \
-    ((TEST_TONE_GAIN_MAX_Q15 + TEST_TONE_RAMP_SAMPLES - 1u) / \
-     TEST_TONE_RAMP_SAMPLES)
 
 static PIO audio_pio = pio0;
 static uint audio_sm;
@@ -35,7 +30,8 @@ static uint32_t dma_buffers[2][I2S_DMA_FRAMES];
 
 static uint32_t phase;
 static volatile uint32_t phase_increment;
-static int32_t test_tone_gain_q15;
+static synth_adsr_t test_tone_envelope;
+static bool envelope_gate_enabled;
 static volatile bool test_tone_enabled;
 static volatile uint8_t test_tone_note = TEST_TONE_INITIAL_NOTE;
 static volatile uint32_t dma_interrupt_count;
@@ -59,23 +55,18 @@ static int16_t render_sine_sample(void) {
     return (int16_t)interpolated;
 }
 
-static int32_t update_test_tone_gain(void) {
-    const int32_t target =
-        test_tone_enabled ? TEST_TONE_GAIN_MAX_Q15 : 0;
-
-    if (test_tone_gain_q15 < target) {
-        test_tone_gain_q15 += TEST_TONE_GAIN_STEP_Q15;
-        if (test_tone_gain_q15 > target) {
-            test_tone_gain_q15 = target;
+static uint32_t update_test_tone_envelope(void) {
+    const bool gate_enabled = test_tone_enabled;
+    if (gate_enabled != envelope_gate_enabled) {
+        if (gate_enabled) {
+            synth_adsr_gate_on(&test_tone_envelope);
+        } else {
+            synth_adsr_gate_off(&test_tone_envelope);
         }
-    } else if (test_tone_gain_q15 > target) {
-        test_tone_gain_q15 -= TEST_TONE_GAIN_STEP_Q15;
-        if (test_tone_gain_q15 < target) {
-            test_tone_gain_q15 = target;
-        }
+        envelope_gate_enabled = gate_enabled;
     }
 
-    return test_tone_gain_q15;
+    return synth_adsr_process(&test_tone_envelope);
 }
 
 static void render_buffer(uint32_t *buffer) {
@@ -83,7 +74,7 @@ static void render_buffer(uint32_t *buffer) {
         // The initial single-voice test tone uses approximately -6 dBFS peak.
         // The final mixer will replace this temporary output scaling.
         const int32_t unscaled_output = render_sine_sample() * 8;
-        const int32_t gain_q15 = update_test_tone_gain();
+        const int32_t gain_q15 = (int32_t)update_test_tone_envelope();
         const int16_t output =
             (int16_t)((unscaled_output * gain_q15) >> 15);
         buffer[frame] = ((uint32_t)(uint16_t)output << 16) |
@@ -157,7 +148,13 @@ void audio_i2s_init(void) {
                   "PIO side-set requires LRCK immediately after BCK");
 
     phase = 0;
-    test_tone_gain_q15 = 0;
+    envelope_gate_enabled = false;
+    synth_adsr_init(&test_tone_envelope,
+                    SYNTH_SAMPLE_RATE_HZ,
+                    SYNTH_ADSR_ATTACK_MS,
+                    SYNTH_ADSR_DECAY_MS,
+                    SYNTH_ADSR_SUSTAIN_Q15,
+                    SYNTH_ADSR_RELEASE_MS);
     phase_increment = synth_midi_note_to_phase_increment(test_tone_note);
 
     audio_sm = pio_claim_unused_sm(audio_pio, true);
@@ -224,6 +221,9 @@ audio_i2s_status_t audio_i2s_get_status(void) {
         .pio_clock_hz = actual_pio_clock_hz,
         .test_tone_enabled = test_tone_enabled,
         .test_tone_note = test_tone_note,
+        .envelope_stage = test_tone_envelope.stage,
+        .envelope_level_q15 =
+            (uint16_t)synth_adsr_level_q15(&test_tone_envelope),
     };
     restore_interrupts(interrupt_state);
     return status;
