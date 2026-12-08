@@ -158,6 +158,15 @@ static bool mml_player_is_playing(void) {
     return mml_player.playing;
 }
 
+// MML, the test tone and MIDI share the fixed voice array. Called by
+// midi_poll() before it dispatches the first message of a poll.
+static void stop_sources_for_midi(void) {
+    if (mml_player_is_playing()) {
+        mml_player_stop();
+    }
+    audio_i2s_set_test_tone_enabled(false);
+}
+
 static void console_submit_line(void) {
     if (console_line_overflow) {
         const mml_error_t error = {
@@ -296,9 +305,11 @@ int main(void) {
            SYNTH_ADSR_RELEASE_MS);
     printf("SD slot disabled: D2/GPIO%u CS=high; remove the microSD card\n",
            EXPANSION_SD_CS_PIN);
-    printf("MIDI IN: UART0 RX=D7/GPIO%u, %u baud, pitch bend +/- %u semitones\n",
+    printf("MIDI IN: UART0 RX=D7/GPIO%u, %u baud, %s, "
+           "pitch bend +/- %u semitones\n",
            MIDI_UART_RX_PIN,
            MIDI_UART_BAUD_RATE,
+           SYNTH_INPUT_CYD_PACKETS ? "CYD packets to 0x10" : "plain MIDI",
            MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES);
     printf("console: USB CDC; MIDI note input takes priority over MML/test tone\n");
     printf("drums: MIDI channel 10; notes 36,37,38,42,45,46,47,50\n");
@@ -310,15 +321,7 @@ int main(void) {
 
     absolute_time_t next_status_time = make_timeout_time_ms(1000);
     while (true) {
-        // MML and MIDI share the fixed voice array. Stop the currently
-        // scheduled MML/test source before dispatching the first MIDI byte.
-        if (midi_input_pending()) {
-            if (mml_player_is_playing()) {
-                mml_player_stop();
-            }
-            audio_i2s_set_test_tone_enabled(false);
-        }
-        midi_poll();
+        midi_poll(stop_sources_for_midi);
         console_poll();
         mml_player_poll();
 
@@ -370,13 +373,19 @@ int main(void) {
                    status.pio_clock_hz);
             printf("midi: active=%u rx=%" PRIu32 " messages=%" PRIu32
                    " note_on=%" PRIu32 " note_off=%" PRIu32
-                   " pitch_bend=%" PRIu32 "\n",
+                   " pitch_bend=%" PRIu32 " uart_err=%" PRIu32
+                   " rx_overflow=%" PRIu32 " packets=%" PRIu32
+                   " packet_err=%" PRIu32 "\n",
                    midi_status.active_note_count,
                    midi_status.received_bytes,
                    midi_status.received_messages,
                    midi_status.note_on_count,
                    midi_status.note_off_count,
-                   midi_status.pitch_bend_count);
+                   midi_status.pitch_bend_count,
+                   midi_status.uart_errors,
+                   midi_status.rx_overflows,
+                   midi_status.packets,
+                   midi_status.packet_errors);
             next_status_time = delayed_by_ms(next_status_time, 1000);
         }
 

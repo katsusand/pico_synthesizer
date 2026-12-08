@@ -23,6 +23,11 @@
 typedef struct {
     uint32_t received_bytes;
     uint32_t received_messages;
+    // UART input (filled by midi.c)
+    uint32_t uart_errors;    // framing, parity, break and FIFO overrun
+    uint32_t rx_overflows;   // bytes lost because the ring buffer was full
+    uint32_t packets;        // CYD packets accepted
+    uint32_t packet_errors;  // CYD packets with a bad SUM, LEN or command
     uint32_t note_on_count;
     uint32_t note_off_count;
     uint32_t pitch_bend_count;
@@ -76,5 +81,9 @@ bool midi_synth_dispatch(midi_synth_t *synth, const midi_message_t *message);
 
 // Releases every allocated voice and stops the percussion voices.
 void midi_synth_all_notes_off(midi_synth_t *synth);
+
+// all_notes_off(), then every channel setting back to its power-on value.
+// The status counters are kept.
+void midi_synth_reset(midi_synth_t *synth);
 
 #endif

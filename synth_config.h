@@ -39,7 +39,22 @@
 #define MIDI_UART_INDEX             0u
 #define MIDI_UART_TX_PIN            0u // XIAO D6; future MIDI OUT
 #define MIDI_UART_RX_PIN            1u // XIAO D7; MIDI IN
+
+// UART input protocol (CMake option SYNTH_INPUT_CYD_PACKETS):
+//   0: plain MIDI IN, 31250 bps.
+//   1: sound packets from the CYD game engine, 115200 bps: MIDI bytes in
+//      JVS-like packets addressed to 0x10 (cyd_packet.h).
+#ifndef SYNTH_INPUT_CYD_PACKETS
+#define SYNTH_INPUT_CYD_PACKETS     0
+#endif
+#if SYNTH_INPUT_CYD_PACKETS
+#define MIDI_UART_BAUD_RATE     115200u
+#else
 #define MIDI_UART_BAUD_RATE      31250u
+#endif
+// Received bytes wait here between the UART interrupt and the main loop.
+// Must be a power of two. 256 bytes is 22 ms at 115200 bps.
+#define MIDI_RX_RING_SIZE          256u
 #define MIDI_PERCUSSION_CHANNEL      9u // MIDI channel 10, zero-based
 
 #endif

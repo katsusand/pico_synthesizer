@@ -254,6 +254,16 @@ bool midi_synth_dispatch(midi_synth_t *synth, const midi_message_t *message) {
     }
 }
 
+void midi_synth_reset(midi_synth_t *synth) {
+    midi_synth_all_notes_off(synth);
+    for (unsigned channel = 0u; channel < MIDI_CHANNEL_COUNT; ++channel) {
+        synth->channel_pitch_bend[channel] = SYNTH_MIDI_PITCH_BEND_CENTER;
+        synth->channel_pitch_bend_range[channel] =
+            MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES;
+    }
+    synth->voice_age = 0u;
+}
+
 void midi_synth_all_notes_off(midi_synth_t *synth) {
     for (unsigned voice_index = 0u;
          voice_index < SYNTH_VOICE_COUNT;

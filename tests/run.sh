@@ -36,5 +36,6 @@ build_and_run test_synth_engine tests/test_synth_engine.c \
     "${engine_sources[@]}"
 build_and_run test_midi_synth tests/test_midi_synth.c midi_synth.c \
     synth_pitch.c percussion_samples.c ima_adpcm.c
+build_and_run test_cyd_packet tests/test_cyd_packet.c cyd_packet.c
 
 echo "all host tests passed"

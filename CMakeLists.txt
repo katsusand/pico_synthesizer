@@ -42,6 +42,7 @@ add_executable(pico_synthesizer
         midi.c
         midi_parser.c
         midi_synth.c
+        cyd_packet.c
         mml_parser.c
         percussion_samples.c
         synth_adsr.c
@@ -49,6 +50,13 @@ add_executable(pico_synthesizer
         synth_pitch.c
         waveforms.c
 )
+
+# UART input protocol: OFF = plain MIDI IN at 31250 bps, ON = sound packets
+# from the CYD game engine at 115200 bps (see synth_config.h, cyd_packet.h).
+option(SYNTH_INPUT_CYD_PACKETS "Receive CYD sound packets instead of plain MIDI" OFF)
+if(SYNTH_INPUT_CYD_PACKETS)
+    target_compile_definitions(pico_synthesizer PRIVATE SYNTH_INPUT_CYD_PACKETS=1)
+endif()
 
 pico_set_program_name(pico_synthesizer "pico_synthesizer")
 pico_set_program_version(pico_synthesizer "0.1")
