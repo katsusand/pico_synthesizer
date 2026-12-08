@@ -40,6 +40,26 @@ static uint16_t velocity_gain_q15(uint8_t velocity) {
                       127u);
 }
 
+// Velocity gain scaled by the channel gain. Unity gain leaves the velocity
+// gain exactly as it was (so MML and default MIDI levels are unchanged).
+static uint16_t voice_gain_q15(uint8_t velocity, uint16_t gain_q15) {
+    const uint32_t velocity_gain = velocity_gain_q15(velocity);
+    if (gain_q15 >= SYNTH_ADSR_LEVEL_MAX_Q15) {
+        return (uint16_t)velocity_gain;
+    }
+    return (uint16_t)((velocity_gain * gain_q15 + 16384u) >> 15);
+}
+
+static synth_patch_t default_patch(uint8_t waveform) {
+    return (synth_patch_t){
+        .waveform = waveform,
+        .attack_ms = SYNTH_ADSR_ATTACK_MS,
+        .decay_ms = SYNTH_ADSR_DECAY_MS,
+        .sustain_q15 = SYNTH_ADSR_SUSTAIN_Q15,
+        .release_ms = SYNTH_ADSR_RELEASE_MS,
+    };
+}
+
 static void envelope_init(synth_adsr_t *envelope) {
     synth_adsr_init(envelope,
                     SYNTH_SAMPLE_RATE_HZ,
@@ -47,6 +67,27 @@ static void envelope_init(synth_adsr_t *envelope) {
                     SYNTH_ADSR_DECAY_MS,
                     SYNTH_ADSR_SUSTAIN_Q15,
                     SYNTH_ADSR_RELEASE_MS);
+}
+
+// Loads the patch's ADSR times. keep_state keeps the current level and stage
+// (a retrigger of a sounding voice continues from where it is).
+static void envelope_configure(synth_adsr_t *envelope,
+                               const synth_patch_t *patch,
+                               bool keep_state) {
+    const uint32_t level = envelope->level_q16_16;
+    const synth_adsr_stage_t stage = envelope->stage;
+    const uint32_t release_step = envelope->release_step_q16_16;
+    synth_adsr_init(envelope,
+                    SYNTH_SAMPLE_RATE_HZ,
+                    patch->attack_ms,
+                    patch->decay_ms,
+                    patch->sustain_q15,
+                    patch->release_ms);
+    if (keep_state) {
+        envelope->level_q16_16 = level;
+        envelope->stage = stage;
+        envelope->release_step_q16_16 = release_step;
+    }
 }
 
 static int32_t render_waveform_value(uint8_t waveform, uint32_t index) {
@@ -97,9 +138,37 @@ static int16_t render_white_noise_sample(synth_voice_t *voice) {
     return (int16_t)((state >> 20) & 0x0fffu) - 2048;
 }
 
+// PSG-style noise: a 15-bit LFSR clocked at 16x the note frequency. The
+// phase accumulator counts clocks: each 2^28 step of the 32-bit phase is one.
+// Long mode feeds back bit 0 ^ bit 1 (period 32767, hiss); short mode feeds
+// back bit 0 ^ bit 6 (a short loop with a metallic, pitched tone).
+static int16_t render_psg_noise_sample(synth_voice_t *voice, bool short_mode) {
+    const uint32_t old_phase = voice->phase;
+    const uint32_t clocks =
+        (uint32_t)(((uint64_t)old_phase + voice->phase_increment) >> 28) -
+        (old_phase >> 28);
+    voice->phase = old_phase + voice->phase_increment;
+
+    uint32_t state = voice->lfsr_state;
+    const unsigned tap = short_mode ? 6u : 1u;
+    for (uint32_t i = 0u; i < clocks; ++i) {
+        const uint32_t feedback = (state ^ (state >> tap)) & 1u;
+        state = (state >> 1) | (feedback << 14);
+    }
+    voice->lfsr_state = (uint16_t)state;
+    return (state & 1u) != 0u ? (int16_t)SYNTH_PULSE_PEAK_LEVEL
+                              : (int16_t)-(int16_t)SYNTH_PULSE_PEAK_LEVEL;
+}
+
 static int16_t render_voice_sample(synth_voice_t *voice) {
-    if (voice->waveform == 7u) {
+    if (voice->waveform == SYNTH_WAVEFORM_WHITE_NOISE) {
         return render_white_noise_sample(voice);
+    }
+    if (voice->waveform == SYNTH_WAVEFORM_PSG_NOISE) {
+        return render_psg_noise_sample(voice, false);
+    }
+    if (voice->waveform == SYNTH_WAVEFORM_PSG_NOISE_SHORT) {
+        return render_psg_noise_sample(voice, true);
     }
 
     const uint32_t index = voice->phase >> SYNTH_PHASE_FRACTION_BITS;
@@ -156,13 +225,17 @@ static void voice_note_on(synth_voice_t *voice,
                           uint8_t midi_note,
                           uint8_t velocity,
                           uint8_t pan,
-                          uint8_t waveform,
-                          bool adsr_enabled) {
+                          const synth_patch_t *patch,
+                          uint16_t gain_q15,
+                          bool adsr_enabled,
+                          bool allow_legato) {
+    const uint8_t waveform = patch->waveform;
     const bool was_active =
         voice->active && voice->envelope.stage != SYNTH_ADSR_IDLE;
     const bool same_note_legato =
-        was_active && voice->note_off_pending && voice->note == midi_note &&
-        voice->waveform == waveform && voice->adsr_enabled == adsr_enabled;
+        allow_legato && was_active && voice->note_off_pending &&
+        voice->note == midi_note && voice->waveform == waveform &&
+        voice->adsr_enabled == adsr_enabled;
     const bool restarting_envelope =
         !was_active || (!voice->adsr_enabled && adsr_enabled);
     voice->note_off_pending = false;
@@ -171,11 +244,14 @@ static void voice_note_on(synth_voice_t *voice,
         // to the envelope, but start a fresh Attack stage.
         if (!was_active) {
             voice->phase = 0u;
+            voice->lfsr_state = 1u;
         }
-        envelope_init(&voice->envelope);
     }
+    envelope_configure(&voice->envelope, patch, !restarting_envelope);
 
-    voice->velocity_gain_q15 = velocity_gain_q15(velocity);
+    voice->velocity = velocity;
+    voice->gain_q15 = gain_q15;
+    voice->velocity_gain_q15 = voice_gain_q15(velocity, gain_q15);
     voice->pan_left_gain_q15 = pan_gain_q15(127u - pan);
     voice->pan_right_gain_q15 = pan_gain_q15(pan);
     voice->note = midi_note;
@@ -271,6 +347,8 @@ void synth_engine_init(synth_engine_t *engine) {
         synth_voice_t *voice = &engine->voices[voice_index];
         *voice = (synth_voice_t){0};
         voice->noise_state = 0x9e3779b9u * (voice_index + 1u);
+        voice->lfsr_state = 1u;
+        voice->gain_q15 = SYNTH_ADSR_LEVEL_MAX_Q15;
         envelope_init(&voice->envelope);
     }
     for (unsigned voice_index = 0u;
@@ -292,28 +370,44 @@ void synth_engine_note_on(synth_engine_t *engine,
     if (voice_index >= SYNTH_VOICE_COUNT) {
         return;
     }
+    const synth_patch_t patch = default_patch(waveform);
     voice_note_on(&engine->voices[voice_index],
                   midi_note,
                   velocity,
                   pan,
-                  waveform,
-                  adsr_enabled);
+                  &patch,
+                  SYNTH_ADSR_LEVEL_MAX_Q15,
+                  adsr_enabled,
+                  true);
 }
 
-void synth_engine_note_on_bent(synth_engine_t *engine,
-                               uint8_t voice_index,
-                               uint8_t midi_note,
-                               uint8_t velocity,
-                               uint8_t pan,
-                               uint8_t waveform,
-                               int16_t pitch_bend,
-                               uint8_t bend_range_semitones) {
+void synth_engine_note_on_patch(synth_engine_t *engine,
+                                uint8_t voice_index,
+                                uint8_t midi_note,
+                                uint8_t velocity,
+                                uint8_t pan,
+                                const synth_patch_t *patch,
+                                uint16_t gain_q15,
+                                int16_t pitch_bend,
+                                uint8_t bend_range_semitones) {
     if (voice_index >= SYNTH_VOICE_COUNT) {
         return;
     }
     synth_voice_t *voice = &engine->voices[voice_index];
-    voice_note_on(voice, midi_note, velocity, pan, waveform, true);
+    voice_note_on(voice, midi_note, velocity, pan, patch, gain_q15, true,
+                  false);
     voice_set_pitch_bend(voice, pitch_bend, bend_range_semitones);
+}
+
+void synth_engine_set_voice_gain(synth_engine_t *engine,
+                                 uint8_t voice_index,
+                                 uint16_t gain_q15) {
+    if (voice_index >= SYNTH_VOICE_COUNT) {
+        return;
+    }
+    synth_voice_t *voice = &engine->voices[voice_index];
+    voice->gain_q15 = gain_q15;
+    voice->velocity_gain_q15 = voice_gain_q15(voice->velocity, gain_q15);
 }
 
 void synth_engine_note_off(synth_engine_t *engine, uint8_t voice_index) {

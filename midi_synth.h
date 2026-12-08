@@ -15,10 +15,15 @@
 #include "midi_parser.h"
 #include "percussion_samples.h"
 #include "synth_config.h"
+#include "synth_engine.h"
 
 #define MIDI_CHANNEL_COUNT 16u
 #define MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES \
     SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES
+// GM starts channel volume at 100; this synth starts at 127 so that a sender
+// that never sends CC 7 plays at the level the synth had before CC 7 existed.
+#define MIDI_DEFAULT_CHANNEL_VOLUME 127u
+#define MIDI_DEFAULT_EXPRESSION 127u
 
 typedef struct {
     uint32_t received_bytes;
@@ -31,6 +36,7 @@ typedef struct {
     uint32_t note_on_count;
     uint32_t note_off_count;
     uint32_t pitch_bend_count;
+    uint32_t program_change_count;
     uint8_t active_note_count;
 } midi_status_t;
 
@@ -41,10 +47,12 @@ typedef struct {
                     uint8_t midi_note,
                     uint8_t velocity,
                     uint8_t pan,
-                    uint8_t waveform,
+                    const synth_patch_t *patch,
+                    uint16_t gain_q15,
                     int16_t pitch_bend,
                     uint8_t bend_range_semitones);
     void (*note_off)(void *context, uint8_t voice_index);
+    void (*set_gain)(void *context, uint8_t voice_index, uint16_t gain_q15);
     void (*set_pitch_bend)(void *context,
                            uint8_t voice_index,
                            int16_t pitch_bend,
@@ -69,6 +77,9 @@ typedef struct {
     midi_synth_voice_t voices[SYNTH_VOICE_COUNT];
     int16_t channel_pitch_bend[MIDI_CHANNEL_COUNT];
     uint8_t channel_pitch_bend_range[MIDI_CHANNEL_COUNT];
+    uint8_t channel_program[MIDI_CHANNEL_COUNT];
+    uint8_t channel_volume[MIDI_CHANNEL_COUNT];     // CC 7
+    uint8_t channel_expression[MIDI_CHANNEL_COUNT]; // CC 11
     uint32_t voice_age;
     midi_status_t status;
 } midi_synth_t;

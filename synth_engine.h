@@ -16,6 +16,16 @@
 #include "synth_adsr.h"
 #include "synth_config.h"
 
+// A sound for one voice: waveform and ADSR. MIDI programs map to patches
+// (synth_patches.h); MML uses the default ADSR with its own waveform.
+typedef struct {
+    uint8_t waveform;
+    uint16_t attack_ms;
+    uint16_t decay_ms;
+    uint16_t sustain_q15;
+    uint16_t release_ms;
+} synth_patch_t;
+
 typedef struct {
     uint32_t phase;
     uint32_t phase_increment;
@@ -27,7 +37,10 @@ typedef struct {
     uint8_t waveform;
     int16_t pitch_bend;
     uint8_t bend_range_semitones;
-    uint32_t noise_state;
+    uint32_t noise_state;  // white noise (xorshift)
+    uint16_t lfsr_state;   // PSG noise (15-bit LFSR)
+    uint8_t velocity;
+    uint16_t gain_q15;     // channel volume x expression (MIDI)
     bool adsr_enabled;
     bool note_off_pending;
     bool active;
@@ -67,15 +80,24 @@ void synth_engine_note_on(synth_engine_t *engine,
                           uint8_t waveform,
                           bool adsr_enabled);
 
-// Note On with ADSR and an initial pitch bend.
-void synth_engine_note_on_bent(synth_engine_t *engine,
-                               uint8_t voice_index,
-                               uint8_t midi_note,
-                               uint8_t velocity,
-                               uint8_t pan,
-                               uint8_t waveform,
-                               int16_t pitch_bend,
-                               uint8_t bend_range_semitones);
+// Note On with a patch, a gain (Q1.15, 32767 = unity) and an initial pitch
+// bend, for MIDI. Unlike synth_engine_note_on() a Note On always strikes the
+// note again (attack from the current level), even right after a Note Off
+// of the same note: MIDI senders re-strike a note with Note Off + Note On.
+void synth_engine_note_on_patch(synth_engine_t *engine,
+                                uint8_t voice_index,
+                                uint8_t midi_note,
+                                uint8_t velocity,
+                                uint8_t pan,
+                                const synth_patch_t *patch,
+                                uint16_t gain_q15,
+                                int16_t pitch_bend,
+                                uint8_t bend_range_semitones);
+
+// Changes the gain of a sounding voice (MIDI channel volume / expression).
+void synth_engine_set_voice_gain(synth_engine_t *engine,
+                                 uint8_t voice_index,
+                                 uint16_t gain_q15);
 
 // Releases at the next rendered frame (see note_on for legato).
 void synth_engine_note_off(synth_engine_t *engine, uint8_t voice_index);

@@ -178,7 +178,7 @@ static void test_track_local_tempo(void) {
 
 static void test_waveform_control(void) {
     mml_score_t score = parse_score(
-        "MML [\"w0 c4 w1 d4 w2 e4 w3 f4 w4 g4 w5 a4 w6 b4 w7 c4\"]");
+        "MML [\"w0 c4 w1 d4 w2 e4 w3 f4 w4 g4 w5 a4 w6 b4 w7 c4 w8 d4 w9 e4\"]");
     mml_track_parser_t parser;
     mml_track_parser_init(&parser,
                           score.tracks[0],
@@ -296,7 +296,7 @@ static void test_errors(void) {
     expect_invalid("MML [\"v128 c4\"]", MML_ERROR_VALUE_OUT_OF_RANGE, 1u);
     expect_invalid("MML [\"p128 c4\"]", MML_ERROR_VALUE_OUT_OF_RANGE, 1u);
     expect_invalid("MML [\"q0 c4\"]", MML_ERROR_VALUE_OUT_OF_RANGE, 1u);
-    expect_invalid("MML [\"w8 c4\"]", MML_ERROR_VALUE_OUT_OF_RANGE, 1u);
+    expect_invalid("MML [\"w10 c4\"]", MML_ERROR_VALUE_OUT_OF_RANGE, 1u);
     expect_invalid("MML [\"ADSR2 c4\"]",
                    MML_ERROR_VALUE_OUT_OF_RANGE,
                    1u);

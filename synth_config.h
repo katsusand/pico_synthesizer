@@ -14,7 +14,14 @@
 // within the signed 16-bit output range before the final safety clamp.
 #define SYNTH_VOICE_MIX_GAIN_Q15   8192u // 0.25 in Q1.15
 #define SYNTH_PERCUSSION_MIX_GAIN_Q15 4096u // 0.125 in Q1.15
-#define SYNTH_WAVEFORM_COUNT         8u
+// Waveforms: 0 sine, 1..3 pulse (1/2, 1/4, 1/8), 4 triangle, 5 rising saw,
+// 6 falling saw, 7 white noise, 8 PSG noise (15-bit LFSR, long period),
+// 9 PSG noise (short period, metallic). PSG noise is clocked at 16x the note
+// frequency, so the note number sets its colour.
+#define SYNTH_WAVEFORM_COUNT        10u
+#define SYNTH_WAVEFORM_WHITE_NOISE   7u
+#define SYNTH_WAVEFORM_PSG_NOISE     8u
+#define SYNTH_WAVEFORM_PSG_NOISE_SHORT 9u
 #define SYNTH_PULSE_PEAK_LEVEL     1448u // 2047 / sqrt(2), RMS-match sine
 
 #define I2S_DMA_FRAMES              64u

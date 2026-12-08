@@ -79,17 +79,26 @@ static void output_note_on(void *context,
                            uint8_t midi_note,
                            uint8_t velocity,
                            uint8_t pan,
-                           uint8_t waveform,
+                           const synth_patch_t *patch,
+                           uint16_t gain_q15,
                            int16_t pitch_bend,
                            uint8_t bend_range_semitones) {
     (void)context;
-    audio_i2s_voice_note_on_bent(voice_index,
-                                 midi_note,
-                                 velocity,
-                                 pan,
-                                 waveform,
-                                 pitch_bend,
-                                 bend_range_semitones);
+    audio_i2s_voice_note_on_patch(voice_index,
+                                  midi_note,
+                                  velocity,
+                                  pan,
+                                  patch,
+                                  gain_q15,
+                                  pitch_bend,
+                                  bend_range_semitones);
+}
+
+static void output_set_gain(void *context,
+                            uint8_t voice_index,
+                            uint16_t gain_q15) {
+    (void)context;
+    audio_i2s_voice_set_gain(voice_index, gain_q15);
 }
 
 static void output_note_off(void *context, uint8_t voice_index) {
@@ -124,6 +133,7 @@ static const midi_synth_output_t audio_output = {
     .context = NULL,
     .note_on = output_note_on,
     .note_off = output_note_off,
+    .set_gain = output_set_gain,
     .set_pitch_bend = output_set_pitch_bend,
     .percussion_trigger = output_percussion_trigger,
     .percussion_all_off = output_percussion_all_off,

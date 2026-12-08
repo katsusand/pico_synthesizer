@@ -157,20 +157,6 @@ void audio_i2s_init(void) {
     pio_sm_set_enabled(audio_pio, audio_sm, true);
 }
 
-void audio_i2s_voice_note_on(uint8_t voice_index,
-                             uint8_t midi_note,
-                             uint8_t velocity,
-                             uint8_t pan,
-                             uint8_t waveform) {
-    audio_i2s_voice_note_on_bent(voice_index,
-                                 midi_note,
-                                 velocity,
-                                 pan,
-                                 waveform,
-                                 SYNTH_MIDI_PITCH_BEND_CENTER,
-                                 SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES);
-}
-
 void audio_i2s_voice_note_on_adsr(uint8_t voice_index,
                                   uint8_t midi_note,
                                   uint8_t velocity,
@@ -188,22 +174,30 @@ void audio_i2s_voice_note_on_adsr(uint8_t voice_index,
     restore_interrupts(interrupt_state);
 }
 
-void audio_i2s_voice_note_on_bent(uint8_t voice_index,
-                                  uint8_t midi_note,
-                                  uint8_t velocity,
-                                  uint8_t pan,
-                                  uint8_t waveform,
-                                  int16_t pitch_bend,
-                                  uint8_t bend_range_semitones) {
+void audio_i2s_voice_note_on_patch(uint8_t voice_index,
+                                   uint8_t midi_note,
+                                   uint8_t velocity,
+                                   uint8_t pan,
+                                   const synth_patch_t *patch,
+                                   uint16_t gain_q15,
+                                   int16_t pitch_bend,
+                                   uint8_t bend_range_semitones) {
     const uint32_t interrupt_state = save_and_disable_interrupts();
-    synth_engine_note_on_bent(&engine,
-                              voice_index,
-                              midi_note,
-                              velocity,
-                              pan,
-                              waveform,
-                              pitch_bend,
-                              bend_range_semitones);
+    synth_engine_note_on_patch(&engine,
+                               voice_index,
+                               midi_note,
+                               velocity,
+                               pan,
+                               patch,
+                               gain_q15,
+                               pitch_bend,
+                               bend_range_semitones);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_voice_set_gain(uint8_t voice_index, uint16_t gain_q15) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_set_voice_gain(&engine, voice_index, gain_q15);
     restore_interrupts(interrupt_state);
 }
 

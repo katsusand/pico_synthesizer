@@ -5,11 +5,13 @@
 #include <string.h>
 
 #include "midi_synth.h"
+#include "synth_patches.h"
 #include "synth_pitch.h"
 
 typedef enum {
     CALL_NOTE_ON,
     CALL_NOTE_OFF,
+    CALL_SET_GAIN,
     CALL_PITCH_BEND,
     CALL_PERCUSSION,
     CALL_PERCUSSION_ALL_OFF,
@@ -21,7 +23,8 @@ typedef struct {
     uint8_t note;
     uint8_t velocity;
     uint8_t pan;
-    uint8_t waveform;
+    const synth_patch_t *patch;
+    uint16_t gain;
     int16_t bend;
     uint8_t range;
     percussion_sound_t sound;
@@ -42,20 +45,28 @@ static call_t *push(void *context, call_type_t type) {
 }
 
 static void rec_note_on(void *context, uint8_t voice, uint8_t note,
-                        uint8_t velocity, uint8_t pan, uint8_t waveform,
+                        uint8_t velocity, uint8_t pan,
+                        const synth_patch_t *patch, uint16_t gain,
                         int16_t bend, uint8_t range) {
     call_t *call = push(context, CALL_NOTE_ON);
     call->voice = voice;
     call->note = note;
     call->velocity = velocity;
     call->pan = pan;
-    call->waveform = waveform;
+    call->patch = patch;
+    call->gain = gain;
     call->bend = bend;
     call->range = range;
 }
 
 static void rec_note_off(void *context, uint8_t voice) {
     push(context, CALL_NOTE_OFF)->voice = voice;
+}
+
+static void rec_set_gain(void *context, uint8_t voice, uint16_t gain) {
+    call_t *call = push(context, CALL_SET_GAIN);
+    call->voice = voice;
+    call->gain = gain;
 }
 
 static void rec_pitch_bend(void *context, uint8_t voice, int16_t bend,
@@ -87,6 +98,7 @@ static void setup(void) {
         .context = &recorder,
         .note_on = rec_note_on,
         .note_off = rec_note_off,
+        .set_gain = rec_set_gain,
         .set_pitch_bend = rec_pitch_bend,
         .percussion_trigger = rec_percussion,
         .percussion_all_off = rec_percussion_all_off,
@@ -109,7 +121,10 @@ static void test_note_on_off_allocates_voices(void) {
     assert(send(0x90u, 60u, 100u));
     assert(last()->type == CALL_NOTE_ON && last()->voice == 0u);
     assert(last()->note == 60u && last()->velocity == 100u);
-    assert(last()->pan == 64u && last()->waveform == 0u);
+    assert(last()->pan == 64u);
+    assert(last()->patch == synth_patch_get(0u));
+    assert(last()->patch->waveform == 0u);
+    assert(last()->gain == 32767u);
     assert(last()->bend == SYNTH_MIDI_PITCH_BEND_CENTER);
     assert(last()->range == MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES);
 
@@ -181,9 +196,16 @@ static void test_pitch_bend(void) {
     send(0x90u, 67u, 100u);
     assert(last()->type == CALL_NOTE_ON && last()->bend == 8191);
 
-    // Reset All Controllers recentres the bend.
+    // Reset All Controllers recentres the bend (then refreshes the gain).
+    const unsigned before = recorder.count;
     assert(send(0xb0u, 121u, 0u));
-    assert(last()->type == CALL_PITCH_BEND && last()->bend == 0);
+    // Two channel-1 voices: two bends to the centre, then two gains.
+    assert(recorder.count == before + 4u);
+    for (unsigned i = before; i < before + 2u; ++i) {
+        assert(recorder.calls[i].type == CALL_PITCH_BEND);
+        assert(recorder.calls[i].bend == 0);
+    }
+    assert(last()->type == CALL_SET_GAIN);
 
     send(0xe1u, 0x00u, 0x00u);
     assert(last()->voice == 1u && last()->bend == -8192);
@@ -231,9 +253,64 @@ static void test_all_notes_off_controllers(void) {
     assert(synth.status.active_note_count == 0u);
 }
 
+static void test_program_change(void) {
+    setup();
+    assert(send(0xc1u, 12u, 0u));
+    assert(recorder.count == 0u); // no sound by itself
+    assert(synth.status.program_change_count == 1u);
+
+    send(0x91u, 60u, 100u);
+    assert(last()->patch == synth_patch_get(12u));
+    assert(last()->patch->waveform == 2u);
+    assert(last()->patch->sustain_q15 == 0u);
+
+    // Other channels keep program 0; unknown programs fall back to 0.
+    send(0x90u, 60u, 100u);
+    assert(last()->patch == synth_patch_get(0u));
+    send(0xc2u, 99u, 0u);
+    send(0x92u, 60u, 100u);
+    assert(last()->patch == synth_patch_get(0u));
+
+    // midi_synth_reset() returns every channel to program 0.
+    midi_synth_reset(&synth);
+    send(0x91u, 62u, 100u);
+    assert(last()->patch == synth_patch_get(0u));
+}
+
+static void test_volume_and_expression(void) {
+    setup();
+    send(0x90u, 60u, 100u);
+    send(0x90u, 64u, 100u);
+    send(0x91u, 67u, 100u);
+    recorder.count = 0u;
+
+    // CC 7 updates every voice of the channel at once.
+    assert(send(0xb0u, 7u, 64u));
+    assert(recorder.count == 2u);
+    assert(recorder.calls[0].type == CALL_SET_GAIN &&
+           recorder.calls[0].voice == 0u);
+    assert(recorder.calls[1].voice == 1u);
+    const uint16_t half = recorder.calls[0].gain;
+    assert(half > 16300u && half < 16600u);
+
+    // CC 11 multiplies with CC 7.
+    send(0xb0u, 11u, 64u);
+    assert(last()->gain > 8100u && last()->gain < 8400u);
+
+    // New notes start at the channel gain.
+    send(0x90u, 72u, 100u);
+    assert(last()->type == CALL_NOTE_ON && last()->gain == recorder.calls[2].gain);
+
+    // Reset All Controllers restores expression, not volume.
+    send(0xb0u, 121u, 0u);
+    assert(last()->type == CALL_SET_GAIN && last()->gain == half);
+
+    send(0xb0u, 7u, 0u);
+    assert(last()->gain == 0u);
+}
+
 static void test_ignored_messages(void) {
     setup();
-    assert(!send(0xc0u, 5u, 0u));  // Program Change (not yet)
     assert(!send(0xd0u, 64u, 0u)); // Channel Pressure
     assert(!send(0xa0u, 60u, 10u)); // Poly Pressure
     assert(recorder.count == 0u);
@@ -246,6 +323,8 @@ int main(void) {
     test_pitch_bend();
     test_drums_on_channel_10();
     test_all_notes_off_controllers();
+    test_program_change();
+    test_volume_and_expression();
     test_ignored_messages();
     puts("midi_synth tests passed");
     return 0;

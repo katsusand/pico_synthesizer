@@ -47,6 +47,7 @@ add_executable(pico_synthesizer
         percussion_samples.c
         synth_adsr.c
         synth_engine.c
+        synth_patches.c
         synth_pitch.c
         waveforms.c
 )

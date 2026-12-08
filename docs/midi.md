@@ -49,10 +49,30 @@ SUMやLENが合わないパケットと未知のコマンドは捨て、`packet_
 
 - Note On（`0x9n`）、ベロシティ0はNote Offとして扱う
 - Note Off（`0x8n`）
+- Program Change（`0xCn`）。そのチャンネルの次のノートから音色が変わる
 - Pitch Bend（`0xEn`、14bit、中央8192）
+- Channel Volume（CC 7）、Expression（CC 11）。発音中のボイスにもすぐ反映する
 - All Sound Off / All Notes Off（CC 120 / 123）
-- Reset All Controllers（CC 121、ピッチベンドを中央へ戻す）
+- Reset All Controllers（CC 121、ピッチベンドを中央へ、Expressionを127へ戻す。Volumeは戻さない）
 - ランニングステータス
+
+Channel Volumeの初期値はGMの100ではなく127にしている（CC 7を送らない送り手で、
+以前と同じ音量になるように）。音量はベロシティ×Volume×Expressionで決まる。
+
+MIDIのNote Onは、同じ音のNote Offの直後でも必ずアタックし直す（Note Off + Note Onで
+打ち直す送り手のため）。MMLの`Q8`のレガートはMMLだけの動きです。
+
+## 音色（Program）
+
+| Program | 波形 | エンベロープ |
+| ---: | --- | --- |
+| 0〜9 | 波形0〜9 | 既定のADSR（A 20 ms、D 180 ms、S 70%、R 300 ms） |
+| 10〜19 | 波形0〜9 | 減衰音（A 2 ms、D 250 ms、S 0、R 80 ms）。効果音やはじく音向け |
+| 20以降 | Program 0と同じ | |
+
+波形の番号はMMLの`W`と同じ（0 サイン、1〜3 パルス、4 三角、5〜6 鋸、7 ホワイトノイズ、
+8 PSG風ノイズ長周期、9 PSG風ノイズ短周期）。PSG風ノイズは15bitのLFSRを音程の16倍の
+周波数で進めるので、ノート番号でノイズの細かさが変わる。表は`synth_patches.c`にある。
 
 ## パーカッション
 

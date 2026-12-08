@@ -6,6 +6,7 @@
 
 #include "percussion_samples.h"
 #include "synth_adsr.h"
+#include "synth_engine.h"
 
 typedef struct {
     uint32_t dma_interrupt_count;
@@ -22,24 +23,22 @@ typedef struct {
 } audio_i2s_status_t;
 
 void audio_i2s_init(void);
-void audio_i2s_voice_note_on(uint8_t voice_index,
-                             uint8_t midi_note,
-                             uint8_t velocity,
-                             uint8_t pan,
-                             uint8_t waveform);
 void audio_i2s_voice_note_on_adsr(uint8_t voice_index,
                                   uint8_t midi_note,
                                   uint8_t velocity,
                                   uint8_t pan,
                                   uint8_t waveform,
                                   bool adsr_enabled);
-void audio_i2s_voice_note_on_bent(uint8_t voice_index,
-                                  uint8_t midi_note,
-                                  uint8_t velocity,
-                                  uint8_t pan,
-                                  uint8_t waveform,
-                                  int16_t pitch_bend,
-                                  uint8_t bend_range_semitones);
+// MIDI Note On: see synth_engine_note_on_patch().
+void audio_i2s_voice_note_on_patch(uint8_t voice_index,
+                                   uint8_t midi_note,
+                                   uint8_t velocity,
+                                   uint8_t pan,
+                                   const synth_patch_t *patch,
+                                   uint16_t gain_q15,
+                                   int16_t pitch_bend,
+                                   uint8_t bend_range_semitones);
+void audio_i2s_voice_set_gain(uint8_t voice_index, uint16_t gain_q15);
 void audio_i2s_voice_note_off(uint8_t voice_index);
 void audio_i2s_voice_set_pitch_bend(uint8_t voice_index,
                                     int16_t pitch_bend,

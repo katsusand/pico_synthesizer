@@ -108,6 +108,8 @@ ERR MML code=13 track=1 position=4 message=value is out of range unexpected=0x39
 | `W5` | 上昇鋸波 |
 | `W6` | 下降鋸波 |
 | `W7` | ホワイトノイズ |
+| `W8` | PSG風ノイズ（15bit LFSR、長周期）。音程で音色（ノイズの細かさ）が変わる |
+| `W9` | PSG風ノイズ（短周期、93サンプル周期の金属的な音） |
 | `ADSR ON` | ADSRエンベロープを有効化（初期値） |
 | `ADSR OFF` | ADSRをバイパスし、ノート中はフルレベルで発音 |
 | `CDEFGAB` | 音符 |

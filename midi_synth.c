@@ -2,7 +2,26 @@
 
 #include <limits.h>
 
+#include "synth_patches.h"
 #include "synth_pitch.h"
+
+static uint16_t channel_gain_q15(const midi_synth_t *synth, uint8_t channel) {
+    const uint32_t product = (uint32_t)synth->channel_volume[channel] *
+                             synth->channel_expression[channel];
+    // 127 * 127 maps to exactly 32767 (unity).
+    return (uint16_t)((product * SYNTH_ADSR_LEVEL_MAX_Q15 + 8064u) / 16129u);
+}
+
+static void reset_channels(midi_synth_t *synth) {
+    for (unsigned channel = 0u; channel < MIDI_CHANNEL_COUNT; ++channel) {
+        synth->channel_pitch_bend[channel] = SYNTH_MIDI_PITCH_BEND_CENTER;
+        synth->channel_pitch_bend_range[channel] =
+            MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES;
+        synth->channel_program[channel] = 0u;
+        synth->channel_volume[channel] = MIDI_DEFAULT_CHANNEL_VOLUME;
+        synth->channel_expression[channel] = MIDI_DEFAULT_EXPRESSION;
+    }
+}
 
 static int find_held_voice(const midi_synth_t *synth,
                            uint8_t channel,
@@ -104,6 +123,21 @@ static void set_channel_pitch_bend(midi_synth_t *synth,
     }
 }
 
+static void update_channel_gain(midi_synth_t *synth, uint8_t channel) {
+    const uint16_t gain = channel_gain_q15(synth, channel);
+    for (unsigned voice_index = 0u;
+         voice_index < SYNTH_VOICE_COUNT;
+         ++voice_index) {
+        if (!synth->voices[voice_index].allocated ||
+            synth->voices[voice_index].channel != channel) {
+            continue;
+        }
+        synth->output.set_gain(synth->output.context,
+                               (uint8_t)voice_index,
+                               gain);
+    }
+}
+
 static void release_channel(midi_synth_t *synth, uint8_t channel) {
     for (unsigned voice_index = 0u;
          voice_index < SYNTH_VOICE_COUNT;
@@ -171,7 +205,8 @@ static void handle_note_on(midi_synth_t *synth,
                           note,
                           velocity,
                           64u,
-                          0u,
+                          synth_patch_get(synth->channel_program[channel]),
+                          channel_gain_q15(synth, channel),
                           synth->channel_pitch_bend[channel],
                           synth->channel_pitch_bend_range[channel]);
     ++synth->status.note_on_count;
@@ -209,19 +244,24 @@ static void handle_control_change(midi_synth_t *synth,
             release_channel(synth, channel);
         }
     } else if (controller == 121u) {
+        // Reset All Controllers: pitch bend and expression (not volume, as
+        // in GM).
         set_channel_pitch_bend(synth, channel, SYNTH_MIDI_PITCH_BEND_CENTER);
+        synth->channel_expression[channel] = MIDI_DEFAULT_EXPRESSION;
+        update_channel_gain(synth, channel);
+    } else if (controller == 7u) {
+        synth->channel_volume[channel] = value;
+        update_channel_gain(synth, channel);
+    } else if (controller == 11u) {
+        synth->channel_expression[channel] = value;
+        update_channel_gain(synth, channel);
     }
-    (void)value;
 }
 
 void midi_synth_init(midi_synth_t *synth, const midi_synth_output_t *output) {
     *synth = (midi_synth_t){0};
     synth->output = *output;
-    for (unsigned channel = 0u; channel < MIDI_CHANNEL_COUNT; ++channel) {
-        synth->channel_pitch_bend[channel] = SYNTH_MIDI_PITCH_BEND_CENTER;
-        synth->channel_pitch_bend_range[channel] =
-            MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES;
-    }
+    reset_channels(synth);
 }
 
 bool midi_synth_dispatch(midi_synth_t *synth, const midi_message_t *message) {
@@ -234,6 +274,11 @@ bool midi_synth_dispatch(midi_synth_t *synth, const midi_message_t *message) {
             return true;
         case 0x90u:
             handle_note_on(synth, channel, message->data1, message->data2);
+            return true;
+        case 0xc0u:
+            // Applies to the channel's next notes, as in GM.
+            synth->channel_program[channel] = message->data1;
+            ++synth->status.program_change_count;
             return true;
         case 0xb0u:
             handle_control_change(synth,
@@ -256,11 +301,7 @@ bool midi_synth_dispatch(midi_synth_t *synth, const midi_message_t *message) {
 
 void midi_synth_reset(midi_synth_t *synth) {
     midi_synth_all_notes_off(synth);
-    for (unsigned channel = 0u; channel < MIDI_CHANNEL_COUNT; ++channel) {
-        synth->channel_pitch_bend[channel] = SYNTH_MIDI_PITCH_BEND_CENTER;
-        synth->channel_pitch_bend_range[channel] =
-            MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES;
-    }
+    reset_channels(synth);
     synth->voice_age = 0u;
 }
 
