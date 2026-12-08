@@ -1,0 +1,113 @@
+#ifndef SYNTH_ENGINE_H
+#define SYNTH_ENGINE_H
+
+// Hardware-independent synthesizer core: voices, percussion voices and the
+// stereo mixer. Plain C with no Pico SDK headers so that it runs in host tests
+// (and later in other simulators).
+//
+// Not thread-safe. On the device audio_i2s.c renders from the DMA interrupt
+// and wraps every other call in save_and_disable_interrupts().
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "percussion_samples.h"
+#include "synth_adsr.h"
+#include "synth_config.h"
+
+typedef struct {
+    uint32_t phase;
+    uint32_t phase_increment;
+    synth_adsr_t envelope;
+    uint16_t velocity_gain_q15;
+    uint16_t pan_left_gain_q15;
+    uint16_t pan_right_gain_q15;
+    uint8_t note;
+    uint8_t waveform;
+    int16_t pitch_bend;
+    uint8_t bend_range_semitones;
+    uint32_t noise_state;
+    bool adsr_enabled;
+    bool note_off_pending;
+    bool active;
+} synth_voice_t;
+
+typedef struct {
+    ima_adpcm_decoder_t decoder;
+    int16_t current_sample;
+    int16_t next_sample;
+    uint32_t age;
+    uint16_t velocity_gain_q15;
+    uint16_t pan_left_gain_q15;
+    uint16_t pan_right_gain_q15;
+    uint8_t subframe;
+    bool has_next_sample;
+    bool active;
+} synth_percussion_voice_t;
+
+typedef struct {
+    synth_voice_t voices[SYNTH_VOICE_COUNT];
+    synth_percussion_voice_t percussion[SYNTH_PERCUSSION_VOICE_COUNT];
+    uint32_t percussion_age;
+    uint32_t clipped_frame_count;
+} synth_engine_t;
+
+void synth_engine_init(synth_engine_t *engine);
+
+// Starts or retriggers a voice. A voice that is still sounding keeps its
+// phase and envelope level (no click); a same-note Note On that arrives
+// before a pending Note Off has been rendered continues as legato.
+// Pitch bend is reset to the centre.
+void synth_engine_note_on(synth_engine_t *engine,
+                          uint8_t voice_index,
+                          uint8_t midi_note,
+                          uint8_t velocity,
+                          uint8_t pan,
+                          uint8_t waveform,
+                          bool adsr_enabled);
+
+// Note On with ADSR and an initial pitch bend.
+void synth_engine_note_on_bent(synth_engine_t *engine,
+                               uint8_t voice_index,
+                               uint8_t midi_note,
+                               uint8_t velocity,
+                               uint8_t pan,
+                               uint8_t waveform,
+                               int16_t pitch_bend,
+                               uint8_t bend_range_semitones);
+
+// Releases at the next rendered frame (see note_on for legato).
+void synth_engine_note_off(synth_engine_t *engine, uint8_t voice_index);
+
+void synth_engine_set_pitch_bend(synth_engine_t *engine,
+                                 uint8_t voice_index,
+                                 int16_t pitch_bend,
+                                 uint8_t bend_range_semitones);
+
+// Changes the note of a sounding voice without retriggering it (pitch bend
+// back to the centre). Used by the test tone.
+void synth_engine_set_voice_note(synth_engine_t *engine,
+                                 uint8_t voice_index,
+                                 uint8_t midi_note);
+
+// Releases every voice now and stops every percussion voice.
+void synth_engine_all_notes_off(synth_engine_t *engine);
+
+void synth_engine_percussion_trigger(synth_engine_t *engine,
+                                     percussion_sound_t sound,
+                                     uint8_t velocity,
+                                     uint8_t pan);
+void synth_engine_percussion_all_off(synth_engine_t *engine);
+
+// Renders frame_count stereo frames. Each frame is the left sample in bits
+// 31..16 and the right sample in bits 15..0 (signed 16-bit), as the I2S PIO
+// program expects.
+void synth_engine_render(synth_engine_t *engine,
+                         uint32_t *frames,
+                         size_t frame_count);
+
+uint8_t synth_engine_active_voice_count(const synth_engine_t *engine);
+uint8_t synth_engine_active_percussion_count(const synth_engine_t *engine);
+
+#endif

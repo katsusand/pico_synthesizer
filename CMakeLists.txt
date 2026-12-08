@@ -41,9 +41,11 @@ add_executable(pico_synthesizer
         ima_adpcm.c
         midi.c
         midi_parser.c
+        midi_synth.c
         mml_parser.c
         percussion_samples.c
         synth_adsr.c
+        synth_engine.c
         synth_pitch.c
         waveforms.c
 )
