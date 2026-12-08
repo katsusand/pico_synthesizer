@@ -20,13 +20,13 @@ MIDIチャンネル10はゼロベースの内部番号では9である。Note On
 0でないときにワンショットを開始し、Note Offは必要としない。同じ音を短時間に
 再発音した場合は、最大8個のパーカッション再生スロットで重ね合わせる。
 
-圧縮データは`percussion_samples.c`に格納している。現在の音源は外部録音ではなく、
+圧縮データは`src/synth/percussion_samples.c`に格納している。現在の音源は外部録音ではなく、
 音の構造を確認するための決定的な合成リファレンス音源である。音源を差し替える
 場合は、`tools/generate_percussion_samples.py`の生成処理を変更するか、同じ形式で
 16 kHz PCMをIMA ADPCMへ変換し、各`ima_adpcm_clip_t`へ登録する。
 
 ```text
-python3 tools/generate_percussion_samples.py > percussion_samples.c
+python3 tools/generate_percussion_samples.py > src/synth/percussion_samples.c
 ```
 
 このコマンドは生成ファイルを直接更新するため、差し替え後は変更内容を確認して

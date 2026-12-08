@@ -9,33 +9,38 @@ mkdir -p "$out"
 
 cc_flags=(-std=c11 -Wall -Wextra -Werror -g -O1
           -fsanitize=address,undefined -fno-omit-frame-pointer
-          -I"$root")
+          -I"$root/src/synth" -I"$root/src/input")
 
-engine_sources=(synth_engine.c synth_patches.c synth_adsr.c synth_pitch.c waveforms.c
-                percussion_samples.c ima_adpcm.c)
+# Sources under src/; the platform layer needs the Pico SDK and is not tested.
+engine_sources=(synth/synth_engine.c synth/synth_patches.c synth/synth_adsr.c
+                synth/synth_pitch.c synth/waveforms.c synth/percussion_samples.c
+                synth/ima_adpcm.c)
 
 build_and_run() {
     local name="$1"
     shift
     local sources=()
     for source in "$@"; do
-        sources+=("$root/$source")
+        case "$source" in
+            tests/*) sources+=("$root/$source") ;;
+            *) sources+=("$root/src/$source") ;;
+        esac
     done
     cc "${cc_flags[@]}" "${sources[@]}" -o "$out/$name"
     "$out/$name"
 }
 
-build_and_run test_midi_parser tests/test_midi_parser.c midi_parser.c
-build_and_run test_synth_adsr tests/test_synth_adsr.c synth_adsr.c
-build_and_run test_synth_pitch tests/test_synth_pitch.c synth_pitch.c
-build_and_run test_ima_adpcm tests/test_ima_adpcm.c ima_adpcm.c \
-    percussion_samples.c
-build_and_run test_mml_parser tests/test_mml_parser.c mml_parser.c \
-    percussion_samples.c ima_adpcm.c
+build_and_run test_midi_parser tests/test_midi_parser.c input/midi_parser.c
+build_and_run test_synth_adsr tests/test_synth_adsr.c synth/synth_adsr.c
+build_and_run test_synth_pitch tests/test_synth_pitch.c synth/synth_pitch.c
+build_and_run test_ima_adpcm tests/test_ima_adpcm.c synth/ima_adpcm.c \
+    synth/percussion_samples.c
+build_and_run test_mml_parser tests/test_mml_parser.c input/mml_parser.c \
+    synth/percussion_samples.c synth/ima_adpcm.c
 build_and_run test_synth_engine tests/test_synth_engine.c \
     "${engine_sources[@]}"
-build_and_run test_midi_synth tests/test_midi_synth.c midi_synth.c \
+build_and_run test_midi_synth tests/test_midi_synth.c input/midi_synth.c \
     "${engine_sources[@]}"
-build_and_run test_cyd_packet tests/test_cyd_packet.c cyd_packet.c
+build_and_run test_cyd_packet tests/test_cyd_packet.c input/cyd_packet.c
 
 echo "all host tests passed"

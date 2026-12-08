@@ -12,7 +12,7 @@
 #include "pico/stdlib.h"
 
 #include "i2s_tx.pio.h"
-#include "synth_config.h"
+#include "board_config.h"
 #include "synth_engine.h"
 #include "synth_pitch.h"
 

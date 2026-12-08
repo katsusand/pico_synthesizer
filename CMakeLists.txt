@@ -36,24 +36,24 @@ pico_sdk_init()
 # Add executable. Default name is the project name, version 0.1
 
 add_executable(pico_synthesizer
-        pico_synthesizer.c
-        audio_i2s.c
-        ima_adpcm.c
-        midi.c
-        midi_parser.c
-        midi_synth.c
-        cyd_packet.c
-        mml_parser.c
-        percussion_samples.c
-        synth_adsr.c
-        synth_engine.c
-        synth_patches.c
-        synth_pitch.c
-        waveforms.c
+        src/main.c
+        src/platform/audio_i2s.c
+        src/platform/midi_uart.c
+        src/input/cyd_packet.c
+        src/input/midi_parser.c
+        src/input/midi_synth.c
+        src/input/mml_parser.c
+        src/synth/ima_adpcm.c
+        src/synth/percussion_samples.c
+        src/synth/synth_adsr.c
+        src/synth/synth_engine.c
+        src/synth/synth_patches.c
+        src/synth/synth_pitch.c
+        src/synth/waveforms.c
 )
 
 # UART input protocol: OFF = plain MIDI IN at 31250 bps, ON = sound packets
-# from the CYD game engine at 115200 bps (see synth_config.h, cyd_packet.h).
+# from the CYD game engine at 115200 bps (see src/platform/board_config.h, src/input/cyd_packet.h).
 option(SYNTH_INPUT_CYD_PACKETS "Receive CYD sound packets instead of plain MIDI" OFF)
 if(SYNTH_INPUT_CYD_PACKETS)
     target_compile_definitions(pico_synthesizer PRIVATE SYNTH_INPUT_CYD_PACKETS=1)
@@ -68,7 +68,7 @@ target_compile_options(pico_synthesizer PRIVATE
 )
 
 # Generate PIO header
-pico_generate_pio_header(pico_synthesizer ${CMAKE_CURRENT_LIST_DIR}/i2s_tx.pio)
+pico_generate_pio_header(pico_synthesizer ${CMAKE_CURRENT_LIST_DIR}/src/platform/i2s_tx.pio)
 
 # Keep the hardware UART available for 31.25 kbit/s MIDI. The console uses
 # USB CDC and does not wait for a host connection during stdio_init_all().
@@ -82,7 +82,9 @@ target_link_libraries(pico_synthesizer
 
 # Add the standard include files to the build
 target_include_directories(pico_synthesizer PRIVATE
-        ${CMAKE_CURRENT_LIST_DIR}
+        ${CMAKE_CURRENT_LIST_DIR}/src/platform
+        ${CMAKE_CURRENT_LIST_DIR}/src/synth
+        ${CMAKE_CURRENT_LIST_DIR}/src/input
 )
 
 # Add any user requested libraries

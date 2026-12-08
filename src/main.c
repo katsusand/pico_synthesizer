@@ -6,9 +6,9 @@
 #include "pico/stdlib.h"
 
 #include "audio_i2s.h"
-#include "midi.h"
+#include "midi_uart.h"
 #include "mml_parser.h"
-#include "synth_config.h"
+#include "board_config.h"
 
 #define CONSOLE_LINE_BUFFER_SIZE (MML_MAX_COMMAND_LENGTH + 1u)
 

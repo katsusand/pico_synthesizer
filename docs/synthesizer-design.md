@@ -164,14 +164,14 @@ void synth_note_off(uint8_t channel, uint8_t note);
 ### 5.2 コード構成
 
 合成とボイス確保はPico SDKへ依存しないC（ホスト単体テスト可能）に分け、
-ハードウェアに触る層を薄くする。
+ハードウェアに触る層を薄くする。ソースは`src/`の下に役割ごとに置く。
 
-| ファイル | 内容 | Pico SDK |
+| ディレクトリ | 内容 | Pico SDK |
 | --- | --- | --- |
-| `synth_engine.c` | ボイス、パーカッションボイス、ミキサー、レンダリング | 使わない |
-| `midi_synth.c` | MIDIチャンネルメッセージの処理、ボイス確保とスティール、チャンネル別ピッチベンド、チャンネル10のドラム | 使わない |
-| `audio_i2s.c` | PIO I2S、DMAダブルバッファ、DMA割り込みからのレンダリング、割り込み禁止区間での`synth_engine`呼び出し、テストトーン | 使う |
-| `midi.c` | UART受信、`midi_parser`から`midi_synth`への受け渡し、`midi_synth`の出力を`audio_i2s`へつなぐ | 使う |
+| `src/main.c` | 起動、USB CDCのコンソール（MML、コマンド）、テストトーンのボタン、状態表示 | 使う |
+| `src/platform/` | `audio_i2s`（PIO I2S、DMAダブルバッファ、DMA割り込みからのレンダリング、割り込み禁止区間での`synth_engine`呼び出し、テストトーン）、`midi_uart`（UART受信の割り込みとリングバッファ、CYDパケットの受信、`midi_synth`の出力を`audio_i2s`へつなぐ）、`i2s_tx.pio`、`board_config.h`（ピン、UART、DMAバッファ） | 使う |
+| `src/synth/` | `synth_engine`（ボイス、パーカッションボイス、ミキサー、レンダリング）、`synth_patches`（音色表）、`synth_adsr`、`synth_pitch`、`waveforms`、`percussion_samples`、`ima_adpcm`、`synth_config.h`（音の設定） | 使わない |
+| `src/input/` | `midi_synth`（MIDIチャンネルメッセージの処理、ボイス確保とスティール、チャンネル別ピッチベンド、チャンネル10のドラム）、`midi_parser`、`mml_parser`、`cyd_packet` | 使わない |
 
 `midi_synth`は発音を`midi_synth_output_t`（関数ポインター）経由で出すため、
 実機では`audio_i2s`、テストでは記録用の関数へつなぐ。

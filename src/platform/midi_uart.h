@@ -1,11 +1,11 @@
-#ifndef MIDI_H
-#define MIDI_H
+#ifndef MIDI_UART_H
+#define MIDI_UART_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
 #include "midi_synth.h"
-#include "synth_config.h"
+#include "board_config.h"
 
 void midi_init(void);
 

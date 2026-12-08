@@ -1,4 +1,4 @@
-#include "midi.h"
+#include "midi_uart.h"
 
 #include "hardware/gpio.h"
 #include "hardware/irq.h"
