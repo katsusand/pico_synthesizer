@@ -12,12 +12,14 @@
 - 補間: 線形補間
 - 出力: 32kHz、signed 16bit、ステレオI2S
 - 定位: 中央（左右へ同じ値を出力）
-- ピーク: 約-6dBFS
+- ミックス: 8ボイスを見込んだ固定ヘッドルーム
 - 音量変化: ADSR（Attack 20ms、Decay 180ms、Sustain 70%、Release 300ms）
 - バッファ: 64ステレオフレーム × 2面
 - 転送: PIO + 2チャンネルDMA
 
-パン、複数ボイス、MIDI、MMLはまだ実装していない。
+USB CDCからMMLを1行受信すると、最大8トラックを8ボイスへ割り当てて演奏する。
+パース成功時は`OK MML tracks=N`、失敗時は`ERR MML ...`を返す。
+UART0 MIDI入力は未実装である。
 
 ### 1.1 テストトーンボタン
 
@@ -108,13 +110,13 @@ Expansion BaseのSWD端子へSWDIO、SWCLK、GNDを接続する。
 
 ## 4. USB CDCコンソール
 
-デバッグ出力と将来のMML入力にはUSB CDCを使用する。
+デバッグ出力とMML入力にはUSB CDCを使用する。
 UART0のD6 / GPIO0とD7 / GPIO1は、31,250bpsのMIDI用に予約する。
 USB CDCがホストへ接続されていなくても、ファームウェアは接続待ちしない。
 
 | XIAO RP2040 | 用途 |
 | --- | --- |
-| USB Type-C | デバッグ出力、将来のMML入力 |
+| USB Type-C | デバッグ出力、MML入力 |
 | D6 / GPIO0 | UART0 TX、将来のMIDI OUT用に予約 |
 | D7 / GPIO1 | UART0 RX、将来のMIDI IN |
 
@@ -129,12 +131,17 @@ I2S: 32000 Hz, 16-bit stereo, BCK=D8/GPIO2, LRCK=D10/GPIO3, DATA=D9/GPIO4
 test scale button: D1/GPIO27, active low, 20 ms debounce
 ADSR: A=20 ms D=180 ms S=22937/32767 R=300 ms
 SD slot disabled: D2/GPIO28 CS=high; remove the microSD card
+console: USB CDC; UART0 is reserved for MIDI
+console input: send MML ["o4 C4"] followed by Enter
 ```
 
-以後、1秒ごとに生成フレーム数、DMA割り込み回数、アンダーラン回数を表示する。
+MMLコマンドを送ると、パース成功後に即座に演奏を開始する。
+イベントの適用は初期版ではメインループから行うため、タイミング分解能は約2msである。
+以後、1秒ごとに発音ボイス数、生成フレーム数、DMA割り込み回数、
+アンダーラン回数、出力クリップ回数を表示する。
 
 ```text
-audio: gate=off note=60 env=idle level=0 frames=... dma_irq=... underrun=0 pio_clk=2048000 Hz
+audio: mml=off voices=0 gate=off note=60 env=idle level=0 frames=... dma_irq=... underrun=0 clipped=0 pio_clk=2048000 Hz
 ```
 
 正常時は`underrun=0`を維持する。

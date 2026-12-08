@@ -38,6 +38,11 @@ pico_sdk_init()
 add_executable(pico_synthesizer
         pico_synthesizer.c
         audio_i2s.c
+        ima_adpcm.c
+        midi.c
+        midi_parser.c
+        mml_parser.c
+        percussion_samples.c
         synth_adsr.c
         synth_pitch.c
         waveforms.c
@@ -74,6 +79,7 @@ target_link_libraries(pico_synthesizer
         hardware_dma
         hardware_pio
         hardware_clocks
+        hardware_uart
 )
 
 pico_add_extra_outputs(pico_synthesizer)

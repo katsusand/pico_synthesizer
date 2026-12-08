@@ -6,6 +6,16 @@
 #define SYNTH_WAVETABLE_SIZE       (1u << SYNTH_WAVETABLE_BITS)
 #define SYNTH_WAVETABLE_INDEX_MASK (SYNTH_WAVETABLE_SIZE - 1u)
 #define SYNTH_PHASE_FRACTION_BITS  (32u - SYNTH_WAVETABLE_BITS)
+#define SYNTH_VOICE_COUNT            8u
+#define SYNTH_PERCUSSION_VOICE_COUNT 8u
+#define SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES 2u
+// Fixed 8-voice headroom. With the renderer's 12-bit-to-16-bit output scale
+// and equal-power pan, this keeps even full-level hard-panned unison voices
+// within the signed 16-bit output range before the final safety clamp.
+#define SYNTH_VOICE_MIX_GAIN_Q15   8192u // 0.25 in Q1.15
+#define SYNTH_PERCUSSION_MIX_GAIN_Q15 4096u // 0.125 in Q1.15
+#define SYNTH_WAVEFORM_COUNT         8u
+#define SYNTH_PULSE_PEAK_LEVEL     1448u // 2047 / sqrt(2), RMS-match sine
 
 #define I2S_DMA_FRAMES              64u
 #define I2S_BCK_PIN                  2u // XIAO D8 / SD SCK
@@ -25,10 +35,11 @@
 // before starting I2S on the three pins otherwise shared with the SD socket.
 #define EXPANSION_SD_CS_PIN        28u // XIAO D2 / SD CS
 
-// Reserved for the MIDI implementation. USB CDC is the debug/MML console.
+// MIDI IN uses the hardware UART. USB CDC remains the debug/MML console.
 #define MIDI_UART_INDEX             0u
 #define MIDI_UART_TX_PIN            0u // XIAO D6; future MIDI OUT
 #define MIDI_UART_RX_PIN            1u // XIAO D7; MIDI IN
 #define MIDI_UART_BAUD_RATE      31250u
+#define MIDI_PERCUSSION_CHANNEL      9u // MIDI channel 10, zero-based
 
 #endif
