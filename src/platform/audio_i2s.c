@@ -12,10 +12,9 @@
 #include "pico/stdlib.h"
 
 #include "i2s_tx.pio.h"
-#include "synth_adsr.h"
-#include "synth_config.h"
+#include "board_config.h"
+#include "synth_engine.h"
 #include "synth_pitch.h"
-#include "waveforms.h"
 
 #define I2S_BITS_PER_CHANNEL 16u
 #define I2S_CHANNEL_COUNT 2u
@@ -23,15 +22,18 @@
 #define I2S_PIO_CYCLES_PER_FRAME \
     (I2S_BITS_PER_CHANNEL * I2S_CHANNEL_COUNT * I2S_PIO_CYCLES_PER_BIT)
 
+// The synthesizer state lives in synth_engine (plain C). This file owns the
+// I2S PIO, the DMA double buffer and the interrupt that renders into it.
+// Every call from the main loop changes the engine with interrupts disabled,
+// because the DMA interrupt renders from the same state.
+
 static PIO audio_pio = pio0;
 static uint audio_sm;
 static int dma_channels[2];
 static uint32_t dma_buffers[2][I2S_DMA_FRAMES];
 
-static uint32_t phase;
-static volatile uint32_t phase_increment;
-static synth_adsr_t test_tone_envelope;
-static bool envelope_gate_enabled;
+static synth_engine_t engine;
+static bool audio_initialized;
 static volatile bool test_tone_enabled;
 static volatile uint8_t test_tone_note = TEST_TONE_INITIAL_NOTE;
 static volatile uint32_t dma_interrupt_count;
@@ -39,47 +41,8 @@ static volatile uint32_t underrun_count;
 static volatile uint32_t rendered_sample_frames;
 static uint32_t actual_pio_clock_hz;
 
-static int16_t render_sine_sample(void) {
-    const uint32_t index = phase >> SYNTH_PHASE_FRACTION_BITS;
-    const uint32_t next_index = (index + 1u) & SYNTH_WAVETABLE_INDEX_MASK;
-
-    // Use the upper 15 fractional bits for Q1.15 interpolation. The wavetable
-    // remains 12-bit, and the intermediate product fits comfortably in int32_t.
-    const uint32_t fraction =
-        (phase >> (SYNTH_PHASE_FRACTION_BITS - 15u)) & 0x7fffu;
-    const int32_t sample0 = waveform_sine[index];
-    const int32_t delta = (int32_t)waveform_sine[next_index] - sample0;
-    const int32_t interpolated = sample0 + ((delta * (int32_t)fraction) >> 15);
-
-    phase += phase_increment;
-    return (int16_t)interpolated;
-}
-
-static uint32_t update_test_tone_envelope(void) {
-    const bool gate_enabled = test_tone_enabled;
-    if (gate_enabled != envelope_gate_enabled) {
-        if (gate_enabled) {
-            synth_adsr_gate_on(&test_tone_envelope);
-        } else {
-            synth_adsr_gate_off(&test_tone_envelope);
-        }
-        envelope_gate_enabled = gate_enabled;
-    }
-
-    return synth_adsr_process(&test_tone_envelope);
-}
-
 static void render_buffer(uint32_t *buffer) {
-    for (uint frame = 0; frame < I2S_DMA_FRAMES; ++frame) {
-        // The initial single-voice test tone uses approximately -6 dBFS peak.
-        // The final mixer will replace this temporary output scaling.
-        const int32_t unscaled_output = render_sine_sample() * 8;
-        const int32_t gain_q15 = (int32_t)update_test_tone_envelope();
-        const int16_t output =
-            (int16_t)((unscaled_output * gain_q15) >> 15);
-        buffer[frame] = ((uint32_t)(uint16_t)output << 16) |
-                        (uint32_t)(uint16_t)output;
-    }
+    synth_engine_render(&engine, buffer, I2S_DMA_FRAMES);
     rendered_sample_frames += I2S_DMA_FRAMES;
 }
 
@@ -142,20 +105,15 @@ static void configure_dma_channel(uint buffer_index, uint other_index) {
 }
 
 void audio_i2s_init(void) {
-    static_assert(SYNTH_WAVETABLE_SIZE == 1024u,
-                  "The initial renderer requires a 1024-sample wavetable");
     static_assert(I2S_LRCK_PIN == I2S_BCK_PIN + 1u,
                   "PIO side-set requires LRCK immediately after BCK");
 
-    phase = 0;
-    envelope_gate_enabled = false;
-    synth_adsr_init(&test_tone_envelope,
-                    SYNTH_SAMPLE_RATE_HZ,
-                    SYNTH_ADSR_ATTACK_MS,
-                    SYNTH_ADSR_DECAY_MS,
-                    SYNTH_ADSR_SUSTAIN_Q15,
-                    SYNTH_ADSR_RELEASE_MS);
-    phase_increment = synth_midi_note_to_phase_increment(test_tone_note);
+    synth_engine_init(&engine);
+
+    audio_initialized = true;
+    if (test_tone_enabled) {
+        synth_engine_note_on(&engine, 0u, test_tone_note, 127u, 64u, 0u, true);
+    }
 
     audio_sm = pio_claim_unused_sm(audio_pio, true);
     const uint offset = pio_add_program(audio_pio, &i2s_tx_program);
@@ -199,8 +157,101 @@ void audio_i2s_init(void) {
     pio_sm_set_enabled(audio_pio, audio_sm, true);
 }
 
+void audio_i2s_voice_note_on_adsr(uint8_t voice_index,
+                                  uint8_t midi_note,
+                                  uint8_t velocity,
+                                  uint8_t pan,
+                                  uint8_t waveform,
+                                  bool adsr_enabled) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_note_on(&engine,
+                         voice_index,
+                         midi_note,
+                         velocity,
+                         pan,
+                         waveform,
+                         adsr_enabled);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_voice_note_on_patch(uint8_t voice_index,
+                                   uint8_t midi_note,
+                                   uint8_t velocity,
+                                   uint8_t pan,
+                                   const synth_patch_t *patch,
+                                   uint16_t gain_q15,
+                                   int16_t pitch_bend,
+                                   uint8_t bend_range_semitones) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_note_on_patch(&engine,
+                               voice_index,
+                               midi_note,
+                               velocity,
+                               pan,
+                               patch,
+                               gain_q15,
+                               pitch_bend,
+                               bend_range_semitones);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_voice_set_gain(uint8_t voice_index, uint16_t gain_q15) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_set_voice_gain(&engine, voice_index, gain_q15);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_voice_note_off(uint8_t voice_index) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_note_off(&engine, voice_index);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_voice_set_pitch_bend(uint8_t voice_index,
+                                    int16_t pitch_bend,
+                                    uint8_t bend_range_semitones) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_set_pitch_bend(&engine,
+                                voice_index,
+                                pitch_bend,
+                                bend_range_semitones);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_all_notes_off(void) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_all_notes_off(&engine);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_percussion_trigger(percussion_sound_t sound,
+                                  uint8_t velocity,
+                                  uint8_t pan) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_percussion_trigger(&engine, sound, velocity, pan);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_percussion_all_off(void) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_percussion_all_off(&engine);
+    restore_interrupts(interrupt_state);
+}
+
 void audio_i2s_set_test_tone_enabled(bool enabled) {
+    const bool changed = test_tone_enabled != enabled;
     test_tone_enabled = enabled;
+    if (!audio_initialized || !changed) {
+        return;
+    }
+
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    if (enabled) {
+        synth_engine_note_on(&engine, 0u, test_tone_note, 127u, 64u, 0u, true);
+    } else {
+        synth_engine_note_off(&engine, 0u);
+    }
+    restore_interrupts(interrupt_state);
 }
 
 void audio_i2s_set_test_tone_note(uint8_t midi_note) {
@@ -208,8 +259,14 @@ void audio_i2s_set_test_tone_note(uint8_t midi_note) {
         midi_note = SYNTH_MIDI_NOTE_COUNT - 1u;
     }
 
-    phase_increment = synth_midi_note_to_phase_increment(midi_note);
     test_tone_note = midi_note;
+    if (!audio_initialized || !test_tone_enabled) {
+        return;
+    }
+
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_set_voice_note(&engine, 0u, midi_note);
+    restore_interrupts(interrupt_state);
 }
 
 audio_i2s_status_t audio_i2s_get_status(void) {
@@ -217,13 +274,17 @@ audio_i2s_status_t audio_i2s_get_status(void) {
     const audio_i2s_status_t status = {
         .dma_interrupt_count = dma_interrupt_count,
         .underrun_count = underrun_count,
+        .clipped_frame_count = engine.clipped_frame_count,
         .sample_frames = rendered_sample_frames,
         .pio_clock_hz = actual_pio_clock_hz,
+        .active_voice_count = synth_engine_active_voice_count(&engine),
+        .active_percussion_count =
+            synth_engine_active_percussion_count(&engine),
         .test_tone_enabled = test_tone_enabled,
         .test_tone_note = test_tone_note,
-        .envelope_stage = test_tone_envelope.stage,
+        .envelope_stage = engine.voices[0].envelope.stage,
         .envelope_level_q15 =
-            (uint16_t)synth_adsr_level_q15(&test_tone_envelope),
+            (uint16_t)synth_adsr_level_q15(&engine.voices[0].envelope),
     };
     restore_interrupts(interrupt_state);
     return status;

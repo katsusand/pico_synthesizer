@@ -34,3 +34,45 @@ uint32_t synth_midi_note_to_phase_increment(uint8_t midi_note) {
     }
     return midi_phase_increments[midi_note];
 }
+
+uint32_t synth_midi_note_to_phase_increment_bent(uint8_t midi_note,
+                                                 int16_t pitch_bend,
+                                                 uint8_t bend_range_semitones) {
+    if (pitch_bend < SYNTH_MIDI_PITCH_BEND_MIN) {
+        pitch_bend = SYNTH_MIDI_PITCH_BEND_MIN;
+    } else if (pitch_bend > SYNTH_MIDI_PITCH_BEND_MAX) {
+        pitch_bend = SYNTH_MIDI_PITCH_BEND_MAX;
+    }
+
+    if (bend_range_semitones == 0u || pitch_bend == 0) {
+        return synth_midi_note_to_phase_increment(midi_note);
+    }
+
+    // Represent the fractional MIDI note in Q16.16. Interpolation between
+    // adjacent table entries is linear in frequency and keeps all pitch-bend
+    // work out of the sample renderer. The maximum error within one semitone
+    // is small enough for the default +/-2-semitone performance range.
+    const int64_t bend_offset_q16 =
+        ((int64_t)pitch_bend * bend_range_semitones * 65536ll) / 8192ll;
+    int64_t bent_note_q16 = ((int64_t)midi_note << 16u) + bend_offset_q16;
+    const int64_t max_note_q16 =
+        ((int64_t)(SYNTH_MIDI_NOTE_COUNT - 1u) << 16u);
+    if (bent_note_q16 < 0) {
+        bent_note_q16 = 0;
+    } else if (bent_note_q16 > max_note_q16) {
+        bent_note_q16 = max_note_q16;
+    }
+
+    const uint8_t lower_note = (uint8_t)(bent_note_q16 >> 16u);
+    const uint32_t fraction_q16 = (uint32_t)bent_note_q16 & 0xffffu;
+    const uint32_t lower_increment = midi_phase_increments[lower_note];
+    const uint32_t upper_increment =
+        lower_note + 1u < SYNTH_MIDI_NOTE_COUNT
+            ? midi_phase_increments[lower_note + 1u]
+            : lower_increment;
+    const uint64_t interpolated =
+        (uint64_t)lower_increment +
+        (((uint64_t)(upper_increment - lower_increment) * fraction_q16 +
+          0x8000u) >> 16u);
+    return (uint32_t)interpolated;
+}
