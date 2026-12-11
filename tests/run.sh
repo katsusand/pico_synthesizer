@@ -35,8 +35,6 @@ build_and_run test_synth_adsr tests/test_synth_adsr.c synth/synth_adsr.c
 build_and_run test_synth_pitch tests/test_synth_pitch.c synth/synth_pitch.c
 build_and_run test_ima_adpcm tests/test_ima_adpcm.c synth/ima_adpcm.c \
     synth/percussion_samples.c
-build_and_run test_mml_parser tests/test_mml_parser.c input/mml_parser.c \
-    synth/percussion_samples.c synth/ima_adpcm.c
 build_and_run test_synth_engine tests/test_synth_engine.c \
     "${engine_sources[@]}"
 build_and_run test_midi_synth tests/test_midi_synth.c input/midi_synth.c \

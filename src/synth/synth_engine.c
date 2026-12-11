@@ -41,23 +41,13 @@ static uint16_t velocity_gain_q15(uint8_t velocity) {
 }
 
 // Velocity gain scaled by the channel gain. Unity gain leaves the velocity
-// gain exactly as it was (so MML and default MIDI levels are unchanged).
+// gain exactly as it was (so default MIDI levels are unchanged).
 static uint16_t voice_gain_q15(uint8_t velocity, uint16_t gain_q15) {
     const uint32_t velocity_gain = velocity_gain_q15(velocity);
     if (gain_q15 >= SYNTH_ADSR_LEVEL_MAX_Q15) {
         return (uint16_t)velocity_gain;
     }
     return (uint16_t)((velocity_gain * gain_q15 + 16384u) >> 15);
-}
-
-static synth_patch_t default_patch(uint8_t waveform) {
-    return (synth_patch_t){
-        .waveform = waveform,
-        .attack_ms = SYNTH_ADSR_ATTACK_MS,
-        .decay_ms = SYNTH_ADSR_DECAY_MS,
-        .sustain_q15 = SYNTH_ADSR_SUSTAIN_Q15,
-        .release_ms = SYNTH_ADSR_RELEASE_MS,
-    };
 }
 
 static void envelope_init(synth_adsr_t *envelope) {
@@ -226,28 +216,16 @@ static void voice_note_on(synth_voice_t *voice,
                           uint8_t velocity,
                           uint8_t pan,
                           const synth_patch_t *patch,
-                          uint16_t gain_q15,
-                          bool adsr_enabled,
-                          bool allow_legato) {
+                          uint16_t gain_q15) {
     const uint8_t waveform = patch->waveform;
     const bool was_active =
         voice->active && voice->envelope.stage != SYNTH_ADSR_IDLE;
-    const bool same_note_legato =
-        allow_legato && was_active && voice->note_off_pending &&
-        voice->note == midi_note && voice->waveform == waveform &&
-        voice->adsr_enabled == adsr_enabled;
-    const bool restarting_envelope =
-        !was_active || (!voice->adsr_enabled && adsr_enabled);
     voice->note_off_pending = false;
-    if (restarting_envelope) {
-        // Preserve phase when switching an active voice from ADSR bypass back
-        // to the envelope, but start a fresh Attack stage.
-        if (!was_active) {
-            voice->phase = 0u;
-            voice->lfsr_state = 1u;
-        }
+    if (!was_active) {
+        voice->phase = 0u;
+        voice->lfsr_state = 1u;
     }
-    envelope_configure(&voice->envelope, patch, !restarting_envelope);
+    envelope_configure(&voice->envelope, patch, was_active);
 
     voice->velocity = velocity;
     voice->gain_q15 = gain_q15;
@@ -256,37 +234,18 @@ static void voice_note_on(synth_voice_t *voice,
     voice->pan_right_gain_q15 = pan_gain_q15(pan);
     voice->note = midi_note;
     voice->waveform = waveform < SYNTH_WAVEFORM_COUNT ? waveform : 0u;
-    voice->adsr_enabled = adsr_enabled;
     voice_set_pitch_bend(voice,
                          SYNTH_MIDI_PITCH_BEND_CENTER,
                          SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES);
 
-    // Ordinary retriggers during Release change only the envelope stage and
-    // keep the current level and phase to prevent a click. A same-note
-    // legato retrigger skips gate_on() altogether, so the envelope itself is
-    // continuous as well.
-    if (!same_note_legato) {
-        if (adsr_enabled) {
-            synth_adsr_gate_on(&voice->envelope);
-        } else {
-            // ADSR OFF means a constant full-level oscillator while the note
-            // is held. Note Off below stops it immediately rather than
-            // releasing.
-            voice->envelope.level_q16_16 = SYNTH_ADSR_LEVEL_MAX_Q16_16;
-            voice->envelope.stage = SYNTH_ADSR_SUSTAIN;
-        }
-    }
+    // A retrigger of a sounding voice keeps its envelope level and phase, so
+    // it does not click; gate_on() starts a new attack from there.
+    synth_adsr_gate_on(&voice->envelope);
     voice->active = true;
 }
 
 static void voice_apply_note_off(synth_voice_t *voice) {
     if (!voice->active) {
-        return;
-    }
-    if (!voice->adsr_enabled) {
-        voice->envelope.level_q16_16 = 0u;
-        voice->envelope.stage = SYNTH_ADSR_IDLE;
-        voice->active = false;
         return;
     }
     synth_adsr_gate_off(&voice->envelope);
@@ -360,27 +319,6 @@ void synth_engine_init(synth_engine_t *engine) {
     engine->clipped_frame_count = 0u;
 }
 
-void synth_engine_note_on(synth_engine_t *engine,
-                          uint8_t voice_index,
-                          uint8_t midi_note,
-                          uint8_t velocity,
-                          uint8_t pan,
-                          uint8_t waveform,
-                          bool adsr_enabled) {
-    if (voice_index >= SYNTH_VOICE_COUNT) {
-        return;
-    }
-    const synth_patch_t patch = default_patch(waveform);
-    voice_note_on(&engine->voices[voice_index],
-                  midi_note,
-                  velocity,
-                  pan,
-                  &patch,
-                  SYNTH_ADSR_LEVEL_MAX_Q15,
-                  adsr_enabled,
-                  true);
-}
-
 void synth_engine_note_on_patch(synth_engine_t *engine,
                                 uint8_t voice_index,
                                 uint8_t midi_note,
@@ -394,8 +332,7 @@ void synth_engine_note_on_patch(synth_engine_t *engine,
         return;
     }
     synth_voice_t *voice = &engine->voices[voice_index];
-    voice_note_on(voice, midi_note, velocity, pan, patch, gain_q15, true,
-                  false);
+    voice_note_on(voice, midi_note, velocity, pan, patch, gain_q15);
     voice_set_pitch_bend(voice, pitch_bend, bend_range_semitones);
 }
 
@@ -416,10 +353,8 @@ void synth_engine_note_off(synth_engine_t *engine, uint8_t voice_index) {
     }
     synth_voice_t *voice = &engine->voices[voice_index];
     if (voice->active) {
-        // Defer the actual release until the renderer sees it. A Note On for
-        // the same note can then cancel this pending gate-off, which gives
-        // q8 same-note MML sequences true PSG-style legato without resetting
-        // either oscillator phase or the ADSR level. The delay is at most one
+        // Defer the actual release until the renderer sees it. A Note On
+        // before that cancels the pending gate-off. The delay is at most one
         // render call (one 64-frame DMA block, 2 ms at 32 kHz, on the device).
         voice->note_off_pending = true;
     }
@@ -435,19 +370,6 @@ void synth_engine_set_pitch_bend(synth_engine_t *engine,
     voice_set_pitch_bend(&engine->voices[voice_index],
                          pitch_bend,
                          bend_range_semitones);
-}
-
-void synth_engine_set_voice_note(synth_engine_t *engine,
-                                 uint8_t voice_index,
-                                 uint8_t midi_note) {
-    if (voice_index >= SYNTH_VOICE_COUNT) {
-        return;
-    }
-    synth_voice_t *voice = &engine->voices[voice_index];
-    voice->note = midi_note;
-    voice_set_pitch_bend(voice,
-                         SYNTH_MIDI_PITCH_BEND_CENTER,
-                         SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES);
 }
 
 void synth_engine_all_notes_off(synth_engine_t *engine) {
@@ -512,13 +434,10 @@ void synth_engine_render(synth_engine_t *engine,
                 }
             }
 
-            uint32_t envelope_q15 = SYNTH_ADSR_LEVEL_MAX_Q15;
-            if (voice->adsr_enabled) {
-                envelope_q15 = synth_adsr_process(&voice->envelope);
-                if (voice->envelope.stage == SYNTH_ADSR_IDLE) {
-                    voice->active = false;
-                    continue;
-                }
+            const uint32_t envelope_q15 = synth_adsr_process(&voice->envelope);
+            if (voice->envelope.stage == SYNTH_ADSR_IDLE) {
+                voice->active = false;
+                continue;
             }
 
             int32_t sample = render_voice_sample(voice);

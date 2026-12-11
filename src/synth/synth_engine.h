@@ -17,7 +17,7 @@
 #include "synth_config.h"
 
 // A sound for one voice: waveform and ADSR. MIDI programs map to patches
-// (synth_patches.h); MML uses the default ADSR with its own waveform.
+// (synth_patches.h).
 typedef struct {
     uint8_t waveform;
     uint16_t attack_ms;
@@ -41,7 +41,6 @@ typedef struct {
     uint16_t lfsr_state;   // PSG noise (15-bit LFSR)
     uint8_t velocity;
     uint16_t gain_q15;     // channel volume x expression (MIDI)
-    bool adsr_enabled;
     bool note_off_pending;
     bool active;
 } synth_voice_t;
@@ -68,22 +67,10 @@ typedef struct {
 
 void synth_engine_init(synth_engine_t *engine);
 
-// Starts or retriggers a voice. A voice that is still sounding keeps its
-// phase and envelope level (no click); a same-note Note On that arrives
-// before a pending Note Off has been rendered continues as legato.
-// Pitch bend is reset to the centre.
-void synth_engine_note_on(synth_engine_t *engine,
-                          uint8_t voice_index,
-                          uint8_t midi_note,
-                          uint8_t velocity,
-                          uint8_t pan,
-                          uint8_t waveform,
-                          bool adsr_enabled);
-
-// Note On with a patch, a gain (Q1.15, 32767 = unity) and an initial pitch
-// bend, for MIDI. Unlike synth_engine_note_on() a Note On always strikes the
-// note again (attack from the current level), even right after a Note Off
-// of the same note: MIDI senders re-strike a note with Note Off + Note On.
+// Starts or retriggers a voice with a patch, a gain (Q1.15, 32767 = unity)
+// and an initial pitch bend, for MIDI. A Note On always strikes the note
+// again (attack from the current level), even right after a Note Off of the
+// same note: MIDI senders re-strike a note with Note Off + Note On.
 void synth_engine_note_on_patch(synth_engine_t *engine,
                                 uint8_t voice_index,
                                 uint8_t midi_note,
@@ -106,12 +93,6 @@ void synth_engine_set_pitch_bend(synth_engine_t *engine,
                                  uint8_t voice_index,
                                  int16_t pitch_bend,
                                  uint8_t bend_range_semitones);
-
-// Changes the note of a sounding voice without retriggering it (pitch bend
-// back to the centre). Used by the test tone.
-void synth_engine_set_voice_note(synth_engine_t *engine,
-                                 uint8_t voice_index,
-                                 uint8_t midi_note);
 
 // Releases every voice now and stops every percussion voice.
 void synth_engine_all_notes_off(synth_engine_t *engine);

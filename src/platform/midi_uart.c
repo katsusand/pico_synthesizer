@@ -24,7 +24,7 @@ static_assert((MIDI_RX_RING_SIZE & (MIDI_RX_RING_SIZE - 1u)) == 0u,
 // API. Voice allocation and message handling live in midi_synth.c.
 //
 // The UART interrupt moves bytes from the 32-byte hardware FIFO into a ring
-// buffer, so the main loop may be busy for a while (MML parsing, USB output)
+// buffer, so the main loop may be busy for a while (USB output)
 // without losing input. The ring has one producer (the interrupt) and one
 // consumer (the main loop).
 
@@ -36,9 +36,7 @@ static volatile uint32_t rx_overflows;
 
 static midi_parser_t parser;
 static midi_synth_t synth;
-#if SYNTH_INPUT_CYD_PACKETS
 static cyd_packet_decoder_t packet_decoder;
-#endif
 
 static void __isr midi_uart_irq_handler(void) {
     uart_hw_t *const hw = uart_get_hw(MIDI_UART_INSTANCE);
@@ -139,63 +137,46 @@ static const midi_synth_output_t audio_output = {
     .percussion_all_off = output_percussion_all_off,
 };
 
-typedef struct {
-    void (*before_first_message)(void);
-    bool handled;
-    bool notified;
-} poll_state_t;
-
-static void notify_input(poll_state_t *state) {
-    if (!state->notified && state->before_first_message != NULL) {
-        state->before_first_message();
-    }
-    state->notified = true;
-}
-
-static void feed_midi_byte(poll_state_t *state, uint8_t byte) {
+static void feed_midi_byte(uint8_t byte) {
     midi_message_t message;
     if (midi_parser_feed(&parser, byte, &message)) {
         ++synth.status.received_messages;
-        notify_input(state);
-        state->handled = midi_synth_dispatch(&synth, &message) ||
-                         state->handled;
+        midi_synth_dispatch(&synth, &message);
     }
 }
 
-#if SYNTH_INPUT_CYD_PACKETS
-static void handle_packet(poll_state_t *state,
-                          const cyd_packet_decoder_t *packet) {
-    if (packet->data_len == 0u) {
+bool midi_dispatch_packet_data(const uint8_t *data, uint8_t length) {
+    if (length == 0u || length > CYD_PACKET_MAX_DATA) {
         ++synth.status.packet_errors;
-        return;
+        return false;
     }
-    switch (packet->data[0]) {
+    switch (data[0]) {
         case CYD_PACKET_CMD_MIDI:
             ++synth.status.packets;
             // Running status is valid only inside one packet, so a lost
             // packet cannot corrupt the next one.
             midi_parser_init(&parser);
-            for (uint8_t i = 1u; i < packet->data_len; ++i) {
-                feed_midi_byte(state, packet->data[i]);
+            for (uint8_t i = 1u; i < length; ++i) {
+                feed_midi_byte(data[i]);
             }
             midi_parser_init(&parser);
-            break;
+            return true;
         case CYD_PACKET_CMD_RESET:
             ++synth.status.packets;
-            notify_input(state);
             midi_parser_init(&parser);
             midi_synth_reset(&synth);
-            break;
+            return true;
         default:
             ++synth.status.packet_errors;
-            break;
+            return false;
     }
 }
 
-static void feed_byte(poll_state_t *state, uint8_t byte) {
+static void feed_byte(uint8_t byte) {
     switch (cyd_packet_decoder_feed(&packet_decoder, byte)) {
         case CYD_PACKET_ACCEPTED:
-            handle_packet(state, &packet_decoder);
+            midi_dispatch_packet_data(packet_decoder.data,
+                                      packet_decoder.data_len);
             break;
         case CYD_PACKET_ERR_SUM:
         case CYD_PACKET_ERR_LENGTH:
@@ -205,18 +186,11 @@ static void feed_byte(poll_state_t *state, uint8_t byte) {
             break;
     }
 }
-#else
-static void feed_byte(poll_state_t *state, uint8_t byte) {
-    feed_midi_byte(state, byte);
-}
-#endif
 
 void midi_init(void) {
     midi_parser_init(&parser);
     midi_synth_init(&synth, &audio_output);
-#if SYNTH_INPUT_CYD_PACKETS
     cyd_packet_decoder_init(&packet_decoder);
-#endif
 
     uart_init(MIDI_UART_INSTANCE, MIDI_UART_BAUD_RATE);
     uart_set_format(MIDI_UART_INSTANCE, 8u, 1u, UART_PARITY_NONE);
@@ -233,28 +207,12 @@ void midi_init(void) {
     uart_set_irqs_enabled(MIDI_UART_INSTANCE, true, false);
 }
 
-bool midi_poll(void (*before_first_message)(void)) {
-    poll_state_t state = {
-        .before_first_message = before_first_message,
-        .handled = false,
-        .notified = false,
-    };
+void midi_poll(void) {
     uint8_t byte;
     while (rx_pop(&byte)) {
         ++synth.status.received_bytes;
-        feed_byte(&state, byte);
+        feed_byte(byte);
     }
-    return state.handled;
-}
-
-bool midi_has_active_notes(void) {
-    const audio_i2s_status_t audio_status = audio_i2s_get_status();
-    return synth.status.active_note_count != 0u ||
-           audio_status.active_percussion_count != 0u;
-}
-
-void midi_all_notes_off(void) {
-    midi_synth_all_notes_off(&synth);
 }
 
 midi_status_t midi_get_status(void) {

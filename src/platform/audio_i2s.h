@@ -5,8 +5,12 @@
 #include <stdint.h>
 
 #include "percussion_samples.h"
-#include "synth_adsr.h"
+#include "board_config.h"
 #include "synth_engine.h"
+
+// One DMA buffer (I2S_DMA_FRAMES frames) lasts this long: 64 / 32 kHz = 2 ms.
+#define AUDIO_RENDER_BUDGET_US \
+    (I2S_DMA_FRAMES * 1000000u / SYNTH_SAMPLE_RATE_HZ)
 
 typedef struct {
     uint32_t dma_interrupt_count;
@@ -16,19 +20,14 @@ typedef struct {
     uint32_t pio_clock_hz;
     uint8_t active_voice_count;
     uint8_t active_percussion_count;
-    bool test_tone_enabled;
-    uint8_t test_tone_note;
-    synth_adsr_stage_t envelope_stage;
-    uint16_t envelope_level_q15;
+    // Time to render one DMA buffer, in microseconds. The max is since the
+    // last audio_i2s_reset_render_max(); the average is a moving average.
+    uint32_t render_us_max;
+    uint32_t render_us_avg;
+    uint32_t render_budget_us; // time one buffer lasts: the deadline
 } audio_i2s_status_t;
 
 void audio_i2s_init(void);
-void audio_i2s_voice_note_on_adsr(uint8_t voice_index,
-                                  uint8_t midi_note,
-                                  uint8_t velocity,
-                                  uint8_t pan,
-                                  uint8_t waveform,
-                                  bool adsr_enabled);
 // MIDI Note On: see synth_engine_note_on_patch().
 void audio_i2s_voice_note_on_patch(uint8_t voice_index,
                                    uint8_t midi_note,
@@ -48,8 +47,8 @@ void audio_i2s_percussion_trigger(percussion_sound_t sound,
                                   uint8_t velocity,
                                   uint8_t pan);
 void audio_i2s_percussion_all_off(void);
-void audio_i2s_set_test_tone_enabled(bool enabled);
-void audio_i2s_set_test_tone_note(uint8_t midi_note);
+// Clears render_us_max (the status print does this every second).
+void audio_i2s_reset_render_max(void);
 audio_i2s_status_t audio_i2s_get_status(void);
 
 #endif

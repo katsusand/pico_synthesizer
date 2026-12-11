@@ -9,16 +9,16 @@
 
 void midi_init(void);
 
-// Dispatches every complete message received so far (the UART interrupt
-// fills a ring buffer). before_first_message, if not NULL, is called once
-// before the first message of this call is dispatched, so the caller can stop
-// other sources sharing the voices. Bytes that carry no message for this
-// synth (MIDI realtime, CYD packets for other nodes) do not trigger it.
-// Returns true if a message was handled.
-bool midi_poll(void (*before_first_message)(void));
+// Dispatches every complete packet received so far (the UART interrupt fills
+// a ring buffer).
+void midi_poll(void);
 
-bool midi_has_active_notes(void);
-void midi_all_notes_off(void);
+// Handles the DATA part of one packet (command byte first, e.g. 70 90 3C 64),
+// the same path the UART takes. Used by the console to inject packets.
+// Returns false (and counts a packet error) for an empty or too long DATA or
+// an unknown command.
+bool midi_dispatch_packet_data(const uint8_t *data, uint8_t length);
+
 midi_status_t midi_get_status(void);
 
 #endif

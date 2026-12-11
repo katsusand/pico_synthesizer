@@ -316,6 +316,18 @@ static void test_ignored_messages(void) {
     assert(recorder.count == 0u);
 }
 
+// Channels 15 and 16 are sound effect channels (not implemented yet): their
+// notes must not play as melodic notes.
+static void test_sound_effect_channels_are_silent(void) {
+    setup();
+    send(0x9eu, 60u, 100u);
+    send(0x9fu, 3u, 100u);
+    send(0x8eu, 60u, 0u);
+    send(0x8fu, 3u, 0u);
+    assert(recorder.count == 0u);
+    assert(synth.status.active_note_count == 0u);
+}
+
 int main(void) {
     test_note_on_off_allocates_voices();
     test_same_held_note_reuses_its_voice();
@@ -326,6 +338,7 @@ int main(void) {
     test_program_change();
     test_volume_and_expression();
     test_ignored_messages();
+    test_sound_effect_channels_are_silent();
     puts("midi_synth tests passed");
     return 0;
 }

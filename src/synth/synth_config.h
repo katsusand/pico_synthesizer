@@ -1,7 +1,7 @@
 #ifndef SYNTH_CONFIG_H
 #define SYNTH_CONFIG_H
 
-// Sound settings shared by the synth core, the MIDI/MML handling and the
+// Sound settings shared by the synth core, the MIDI handling and the
 // host tests. Pins and other board settings are in platform/board_config.h.
 
 #define SYNTH_SAMPLE_RATE_HZ       32000u
@@ -33,5 +33,7 @@
 #define SYNTH_ADSR_RELEASE_MS     300u
 
 #define MIDI_PERCUSSION_CHANNEL      9u // MIDI channel 10, zero-based
+#define MIDI_SE_PITCHED_CHANNEL     14u // MIDI channel 15: pitched sound effects
+#define MIDI_SE_CHANNEL             15u // MIDI channel 16: sound effects
 
 #endif

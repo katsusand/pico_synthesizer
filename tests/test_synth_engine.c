@@ -15,6 +15,21 @@ static const synth_patch_t default_patch = {
     .release_ms = SYNTH_ADSR_RELEASE_MS,
 };
 
+// Plain note on with the default envelope, centre pitch bend and unity gain.
+static void note_on(synth_engine_t *engine,
+                    uint8_t voice,
+                    uint8_t note,
+                    uint8_t velocity,
+                    uint8_t pan,
+                    uint8_t waveform) {
+    synth_patch_t patch = default_patch;
+    patch.waveform = waveform;
+    synth_engine_note_on_patch(engine, voice, note, velocity, pan, &patch,
+                               SYNTH_ADSR_LEVEL_MAX_Q15,
+                               0,
+                               SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES);
+}
+
 static int16_t left_of(uint32_t frame) {
     return (int16_t)(uint16_t)(frame >> 16);
 }
@@ -68,7 +83,7 @@ static void test_note_on_release_and_idle(void) {
     synth_engine_t engine;
     synth_engine_init(&engine);
 
-    synth_engine_note_on(&engine, 0u, 69u, 127u, 64u, 0u, true);
+    note_on(&engine, 0u, 69u, 127u, 64u, 0u);
     assert(synth_engine_active_voice_count(&engine) == 1u);
     assert(render_frames(&engine, ms_to_frames(50u), NULL, NULL) > 0u);
     assert(engine.voices[0].envelope.stage == SYNTH_ADSR_DECAY);
@@ -85,67 +100,34 @@ static void test_note_on_release_and_idle(void) {
     assert(render_frames(&engine, 256u, NULL, NULL) == 0u);
 }
 
-static void test_adsr_off_stops_at_next_frame(void) {
-    synth_engine_t engine;
-    synth_engine_init(&engine);
-
-    synth_engine_note_on(&engine, 3u, 60u, 100u, 64u, 1u, false);
-    assert(render_frames(&engine, 256u, NULL, NULL) > 0u);
-    synth_engine_note_off(&engine, 3u);
-    assert(render_frames(&engine, 256u, NULL, NULL) == 0u);
-    assert(!engine.voices[3].active);
-}
-
 static void test_hard_pan(void) {
     synth_engine_t engine;
     synth_engine_init(&engine);
 
     int32_t left = 0;
     int32_t right = 0;
-    synth_engine_note_on(&engine, 0u, 69u, 127u, 0u, 0u, false);
+    note_on(&engine, 0u, 69u, 127u, 0u, 0u);
     render_frames(&engine, 512u, &left, &right);
     assert(left > 1000);
     assert(right == 0);
 
     synth_engine_all_notes_off(&engine);
     left = right = 0;
-    synth_engine_note_on(&engine, 0u, 69u, 127u, 127u, 0u, false);
+    note_on(&engine, 0u, 69u, 127u, 127u, 0u);
     render_frames(&engine, 512u, &left, &right);
     assert(left == 0);
     assert(right > 1000);
-}
-
-static void test_same_note_legato_and_retrigger(void) {
-    synth_engine_t engine;
-    synth_engine_init(&engine);
-
-    synth_engine_note_on(&engine, 0u, 60u, 100u, 64u, 0u, true);
-    render_frames(&engine, ms_to_frames(400u), NULL, NULL);
-    assert(engine.voices[0].envelope.stage == SYNTH_ADSR_SUSTAIN);
-
-    // Note Off then the same note before a render: legato, no new attack.
-    synth_engine_note_off(&engine, 0u);
-    synth_engine_note_on(&engine, 0u, 60u, 100u, 64u, 0u, true);
-    assert(engine.voices[0].envelope.stage == SYNTH_ADSR_SUSTAIN);
-    assert(!engine.voices[0].note_off_pending);
-
-    // A different note retriggers the envelope from its current level.
-    const uint32_t level = engine.voices[0].envelope.level_q16_16;
-    synth_engine_note_off(&engine, 0u);
-    synth_engine_note_on(&engine, 0u, 62u, 100u, 64u, 0u, true);
-    assert(engine.voices[0].envelope.stage == SYNTH_ADSR_ATTACK);
-    assert(engine.voices[0].envelope.level_q16_16 == level);
 }
 
 static void test_pitch_bend_changes_increment(void) {
     synth_engine_t engine;
     synth_engine_init(&engine);
 
-    synth_engine_note_on(&engine, 0u, 60u, 100u, 64u, 0u, true);
+    note_on(&engine, 0u, 60u, 100u, 64u, 0u);
     const uint32_t centre = engine.voices[0].phase_increment;
     synth_engine_set_pitch_bend(&engine, 0u, 8191, 2u);
     assert(engine.voices[0].phase_increment > centre);
-    synth_engine_set_voice_note(&engine, 0u, 60u);
+    synth_engine_set_pitch_bend(&engine, 0u, 0, 2u); // back to the centre
     assert(engine.voices[0].phase_increment == centre);
 
     synth_engine_note_on_patch(&engine, 1u, 60u, 100u, 64u, &default_patch,
@@ -219,7 +201,7 @@ static void test_voice_gain(void) {
 static uint32_t lfsr_period(uint8_t waveform) {
     synth_engine_t engine;
     synth_engine_init(&engine);
-    synth_engine_note_on(&engine, 0u, 69u, 127u, 64u, waveform, false);
+    note_on(&engine, 0u, 69u, 127u, 64u, waveform);
     synth_voice_t *voice = &engine.voices[0];
     // Exactly one LFSR clock per frame.
     voice->phase = 0u;
@@ -248,10 +230,8 @@ static void test_psg_noise(void) {
     // The note sets the clock: a higher note changes the LFSR more often.
     synth_engine_t engine;
     synth_engine_init(&engine);
-    synth_engine_note_on(&engine, 0u, 36u, 127u, 64u,
-                         SYNTH_WAVEFORM_PSG_NOISE, false);
-    synth_engine_note_on(&engine, 1u, 96u, 127u, 64u,
-                         SYNTH_WAVEFORM_PSG_NOISE, false);
+    note_on(&engine, 0u, 36u, 127u, 64u, SYNTH_WAVEFORM_PSG_NOISE);
+    note_on(&engine, 1u, 96u, 127u, 64u, SYNTH_WAVEFORM_PSG_NOISE);
     uint32_t buffer[BLOCK_FRAMES];
     uint32_t low_changes = 0u;
     uint32_t high_changes = 0u;
@@ -270,7 +250,7 @@ static void test_out_of_range_voice_is_ignored(void) {
     synth_engine_t engine;
     synth_engine_init(&engine);
 
-    synth_engine_note_on(&engine, SYNTH_VOICE_COUNT, 60u, 100u, 64u, 0u, true);
+    note_on(&engine, SYNTH_VOICE_COUNT, 60u, 100u, 64u, 0u);
     synth_engine_note_off(&engine, SYNTH_VOICE_COUNT);
     synth_engine_set_pitch_bend(&engine, SYNTH_VOICE_COUNT, 100, 2u);
     assert(synth_engine_active_voice_count(&engine) == 0u);
@@ -310,9 +290,8 @@ static void test_render_regression(void) {
     synth_engine_init(&engine);
 
     for (uint8_t w = 0u; w < 8u; ++w) {
-        synth_engine_note_on(&engine, w, (uint8_t)(48u + 5u * w),
-                             (uint8_t)(40u + 10u * w), (uint8_t)(16u * w), w,
-                             (w & 1u) == 0u);
+        note_on(&engine, w, (uint8_t)(48u + 5u * w),
+                (uint8_t)(40u + 10u * w), (uint8_t)(16u * w), w);
     }
     synth_engine_percussion_trigger(&engine, PERCUSSION_SNARE, 100u, 30u);
 
@@ -333,15 +312,13 @@ static void test_render_regression(void) {
         }
     }
     printf("synth_engine render hash %016llx\n", (unsigned long long)hash);
-    assert(hash == UINT64_C(0xabb09fed6ffa13dd));
+    assert(hash == UINT64_C(0x7fbb25cd2306a0b2));
 }
 
 int main(void) {
     test_init_is_silent();
     test_note_on_release_and_idle();
-    test_adsr_off_stops_at_next_frame();
     test_hard_pan();
-    test_same_note_legato_and_retrigger();
     test_pitch_bend_changes_increment();
     test_midi_note_on_always_restrikes();
     test_patch_envelope();

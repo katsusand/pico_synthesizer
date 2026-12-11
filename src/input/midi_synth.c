@@ -157,6 +157,10 @@ static void handle_note_on(midi_synth_t *synth,
                            uint8_t channel,
                            uint8_t note,
                            uint8_t velocity) {
+    if (channel == MIDI_SE_PITCHED_CHANNEL || channel == MIDI_SE_CHANNEL) {
+        // Sound effects are not implemented yet; do not play them as notes.
+        return;
+    }
     if (channel == MIDI_PERCUSSION_CHANNEL) {
         if (velocity == 0u) {
             ++synth->status.note_off_count;
@@ -216,6 +220,9 @@ static void handle_note_on(midi_synth_t *synth,
 static void handle_note_off(midi_synth_t *synth,
                             uint8_t channel,
                             uint8_t note) {
+    if (channel == MIDI_SE_PITCHED_CHANNEL || channel == MIDI_SE_CHANNEL) {
+        return; // Note Off is ignored on sound effect channels
+    }
     if (channel == MIDI_PERCUSSION_CHANNEL) {
         ++synth->status.note_off_count;
         return;

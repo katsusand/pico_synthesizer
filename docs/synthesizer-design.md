@@ -30,9 +30,8 @@ RP2040を使用した波形メモリー方式シンセサイザーの初期設�
 | 音声転送 | PIO + DMAダブルバッファ |
 | DMAハーフバッファ | 64ステレオフレーム（2ms） |
 | DAC | PCM5102A |
-| 演奏入力 | UART MIDI IN |
-| テスト・制御入力 | USB CDCコンソールのMMLコマンド |
-| テストトーンボタン | Expansion Base USER button、XIAO D1 / GPIO27、active low |
+| 演奏入力 | UART（CYDゲームエンジンのパケット、115,200 baud） |
+| 制御・デバッグ | USB CDCコンソール |
 
 フィルター、モジュレーションエフェクト、ディレイ、リバーブは初期仕様に含めない。
 
@@ -141,15 +140,7 @@ Release開始時に現在レベルから300msで0になる増分を一度だけ�
 AttackまたはDecay途中で解放してもRelease時間が一定になる。
 Release途中の再発音は現在レベルからAttackへ移行し、不連続な音量変更を避ける。
 
-MIDI、MML、直接テストコマンドは共通の発音APIを使用する。
-
-```c
-void synth_note_on(uint8_t channel, uint8_t note, uint8_t velocity);
-void synth_note_off(uint8_t channel, uint8_t note);
-```
-
-パン、音色、ADSR有効/無効などのパラメーターはMIDIチャンネルまたはMMLトラック単位で保持し、
-ボイス確保時に反映する。
+音色とパンなどのパラメーターはMIDIチャンネル単位で保持し、ボイス確保時に反映する。
 
 ### 5.1 ボイス確保とスティール
 
@@ -168,10 +159,12 @@ void synth_note_off(uint8_t channel, uint8_t note);
 
 | ディレクトリ | 内容 | Pico SDK |
 | --- | --- | --- |
-| `src/main.c` | 起動、USB CDCのコンソール（MML、コマンド）、テストトーンのボタン、状態表示 | 使う |
-| `src/platform/` | `audio_i2s`（PIO I2S、DMAダブルバッファ、DMA割り込みからのレンダリング、割り込み禁止区間での`synth_engine`呼び出し、テストトーン）、`midi_uart`（UART受信の割り込みとリングバッファ、CYDパケットの受信、`midi_synth`の出力を`audio_i2s`へつなぐ）、`i2s_tx.pio`、`board_config.h`（ピン、UART、DMAバッファ） | 使う |
+| `src/main.c` | 起動、USB CDCのコンソール（`PKT`、`SE`、`RESET`）、状態表示 | 使う |
+| `src/platform/` | `audio_i2s`（PIO I2S、DMAダブルバッファ、DMA割り込みからのレンダリングとその時間の測定、割り込み禁止区間での`synth_engine`呼び出し）、`midi_uart`（UART受信の割り込みとリングバッファ、CYDパケットの処理、`midi_synth`の出力を`audio_i2s`へつなぐ）、`i2s_tx.pio`、`board_config.h`（ピン、UART、DMAバッファ） | 使う |
 | `src/synth/` | `synth_engine`（ボイス、パーカッションボイス、ミキサー、レンダリング）、`synth_patches`（音色表）、`synth_adsr`、`synth_pitch`、`waveforms`、`percussion_samples`、`ima_adpcm`、`synth_config.h`（音の設定） | 使わない |
-| `src/input/` | `midi_synth`（MIDIチャンネルメッセージの処理、ボイス確保とスティール、チャンネル別ピッチベンド、チャンネル10のドラム）、`midi_parser`、`mml_parser`、`cyd_packet` | 使わない |
+| `src/input/` | `midi_synth`（MIDIチャンネルメッセージの処理、ボイス確保とスティール、チャンネル別ピッチベンド、チャンネル10のドラム）、`midi_parser`、`cyd_packet` | 使わない |
+
+ゲーム用の設計（入力、チャンネル、効果音、ボイスの割り当て）は[game-sound.md](game-sound.md)にある。
 
 `midi_synth`は発音を`midi_synth_output_t`（関数ポインター）経由で出すため、
 実機では`audio_i2s`、テストでは記録用の関数へつなぐ。
@@ -250,15 +243,14 @@ PCM5102Aは16bit I2Sを受信でき、BCKから内部システムクロックを
 
 ## 9. UART・USB割り当て
 
-XIAO RP2040では、USB CDCをデバッグ・MMLコンソールに使用し、
-ハードウェアUART0を31,250bpsのMIDI専用にする。
-これにより、XIAOの外部ピンに出ていないUART1 RXのGPIO5を必要としない。
+XIAO RP2040では、USB CDCをデバッグ・コンソールに使用し、ハードウェアUART0をCYDのパケット
+の受信専用にする。これにより、XIAOの外部ピンに出ていないUART1 RXのGPIO5を必要としない。
 
 | インターフェース | XIAOピン | RP2040 GPIO | ボーレート | 用途 |
 | --- | --- | ---: | ---: | --- |
-| UART0 TX | D6 / TX | GPIO0 | 31250 | 将来のMIDI OUT用に予約 |
-| UART0 RX | D7 / RX | GPIO1 | 31250 | MIDI IN |
-| USB CDC | USB Type-C | GPIO不使用 | - | デバッグ出力・MML入力 |
+| UART0 TX | D6 / TX | GPIO0 | - | 使わない |
+| UART0 RX | D7 / RX | GPIO1 | 115200 | CYDのパケット（[midi.md](midi.md)） |
+| USB CDC | USB Type-C | GPIO不使用 | - | デバッグ出力・コンソール |
 
 UART0にはデバッグ文字列を出力しない。USB CDCがホストへ接続されていなくても、
 音声生成を停止したり接続待ちしたりしない構成とする。
@@ -268,13 +260,13 @@ UART0にはデバッグ文字列を出力しない。USB CDCがホストへ接�
 | XIAOピン | RP2040 GPIO | 割り当て |
 | --- | ---: | --- |
 | D0 / A0 | GPIO26 | Groveアナログ・デジタル拡張用 |
-| D1 / A1 | GPIO27 | Expansion Base USER button |
+| D1 / A1 | GPIO27 | Expansion Base USER button（使わない） |
 | D2 / A2 | GPIO28 | SD CS、出力High固定 |
 | D3 / A3 | GPIO29 | Expansion Baseブザー用に予約 |
 | D4 / SDA | GPIO6 | OLED・RTC・Grove I2C SDA |
 | D5 / SCL | GPIO7 | OLED・RTC・Grove I2C SCL |
-| D6 / TX | GPIO0 | UART0 TX、将来のMIDI OUT用に予約 |
-| D7 / RX | GPIO1 | UART0 RX、MIDI IN |
+| D6 / TX | GPIO0 | UART0 TX（使わない） |
+| D7 / RX | GPIO1 | UART0 RX、CYDのパケット |
 | D8 / SCK | GPIO2 | I2S BCK、SD SCKと共用 |
 | D9 / MISO | GPIO4 | I2S DATA、SD MISOと共用 |
 | D10 / MOSI | GPIO3 | I2S LRCK、SD MOSIと共用 |
@@ -289,107 +281,30 @@ Expansion Baseの接続根拠:
 - [Seeed Studio Expansion Base for XIAO Wiki](https://wiki.seeedstudio.com/ja/Seeeduino-XIAO-Expansion-Board/)
 - [Expansion Base v1.0回路図](https://files.seeedstudio.com/wiki/Seeeduino-XIAO-Expansion-Board/document/Seeeduino%20XIAO%20Expansion%20board_v1.0_SCH_200824.pdf)
 
-標準MIDI DIN入力は電流ループ方式であり、通常はフォトカプラを含む規格に沿った入力回路が必要である。
-MIDI DIN端子をRP2040のGPIOへ直接接続しない。
-
-### 9.2 テストトーンボタン
-
-Expansion BaseのUSER buttonはXIAO D1（GPIO27）とGNDの間に接続されている。
-RP2040の内部プルアップを有効にし、20msのソフトウェアデバウンスを行う。
-
-初期テストコードでは、ボタンを押すたびに
-`C4 D4 E4 F4 G4 A4 B4 C5`の順で音を進め、押している間だけ発音する。
-GPIO27の安定したLowへの変化を押下エッジとして扱い、C5の次はC4へ戻る。
-ボタン押下でADSRをAttackへ、解放でReleaseへ移行する。
-将来はボタン押下を`note_on(A4)`、解放を`note_off(A4)`へ置き換える。
-
 ## 10. MIDI
 
-初期MIDI実装は次に対応する。
+MIDIの対応メッセージ、音色、ドラムは[midi.md](midi.md)にある。UART受信バイトは
+音声レンダラー外でデコードし、System ExclusiveとMIDIクロックは音源を変更せずに無視する。
+ピッチベンド幅は初期値を上下2半音とし、チャンネルごとのベンド値を現在発音中のボイスへ
+即時反映する。
 
-- Note Onとベロシティ
-- Note Off
-- ベロシティ0のNote OnをNote Offとして処理
-- ランニングステータス
-- チャンネル別Pitch Bend
-- Control Change 120/123によるチャンネル停止
-- Control Change 121によるピッチベンド初期化
-
-UART受信バイトは音声レンダラー外でデコードする。System ExclusiveとMIDIクロックは
-音源を変更せずに無視する。ピッチベンド幅は初期値を上下2半音とし、チャンネルごとの
-ベンド値を現在発音中のボイスへ即時反映する。
-
-MIDIとMML/テストトーンは8ボイスを共有するため、MIDI入力を受信したループでMMLと
-テストトーンを停止し、MIDI側がボイスを占有する。USB CDCからMMLを開始するときは
-MIDIボイスを停止してからMMLを開始する。
-
-## 11. MMLシーケンサー
-
-MMLはテスト・デモ演奏用の入力とし、音声割り込み内では解析しない。
-コンソールで`MML ["track 1", "track 2", ...]`を1行受信し、
-最大8個のモノフォニックトラックを同じサンプル時刻から開始する。
-配列全体をドライラン検証し、1トラックでもエラーがあれば演奏を開始しない。
-
-イベント時刻はマイクロ秒ではなく、出力済みサンプルフレーム数で表す。
-
-```c
-typedef struct {
-    uint64_t sample_time;
-    uint8_t type;
-    uint8_t channel;
-    uint8_t note;
-    uint8_t velocity;
-} sequencer_event_t;
-```
-
-音声サンプルカウンターを基準にすることで、MMLテンポをDACのクロックへ同期させる。
-初期実装ではメインループが音声サンプルカウンターを監視し、バッファ境界相当の
-約2ms分解能でイベントを適用する。将来、必要になれば音声バッファ内のフレーム位置
-まで適用する。
-
-例:
-
-```text
-MML ["o4 C1", "o4 E1", "o4 G1", "o5 C1", "o2 C1"]
-```
-
-各トラックは`T O L V P Q W ADSR`、音符、休符、付点、タイ、半音変化、
-オクターブ移動を扱う。詳細な構文、範囲、エラー仕様は
-[MMLコマンド・パーサー仕様](mml.md)に定義する。
-
-初期コンソールコマンド計画は次のとおり。
-
-```text
-MML [<トラック文字列>, ...]
-STOP
-STATUS
-NOTEON <ノート番号> <ベロシティ>
-NOTEOFF <ノート番号>
-```
-
-パーサーはPico SDKへ依存せず、ホスト単体テストを可能にする。
-検証後はトラックごとにイベントを逐次生成し、巨大なイベント配列や動的メモリを使用しない。
-
-MMLの解析とスケジューリング負荷は十分に小さい。
-テンポ120では四分音符が16,000サンプル継続する一方、
-音源は毎サンプル最大8ボイスを計算する。
-
-## 12. 実装順序
+## 11. 実装順序
 
 1. 自動生成されたblink/DMAサンプルをプロジェクト用モジュールと設定へ置き換える。
-2. テストトーンを使い、PCM5102AへPIO I2S出力する。
+2. PCM5102AへPIO I2S出力する。
 3. DMAダブルバッファとアンダーラン診断を追加する。
 4. 1,024サンプル、32bit位相の1ボイスを実装する。
 5. 線形補間を追加し、音程と波形の連続性を確認する。
 6. 単音ADSRを追加する。
-7. 初期MMLパーサーを追加する。 (完了)
-8. 8ボイスのアロケーターとステレオミキサーを追加する。 (初期版完了)
-9. ベロシティ、等電力パン、ボイススティールを追加する。 (ベロシティ・パン完了)
-10. UART0 MIDI INと共通発音APIを追加する。
-11. USB CDCコンソール、MMLスケジューラー、直接発音コマンドを追加する。 (MML完了)
-12. 8音同時発音時のレンダリング時間とバッファ余裕を測定する。
+7. 8ボイスのアロケーターとステレオミキサーを追加する。 (初期版完了)
+8. ベロシティ、等電力パン、ボイススティールを追加する。 (完了)
+9. UART0のCYDパケット受信とMIDIの発音APIを追加する。 (完了)
+10. USB CDCコンソールを追加する。 (完了)
+11. 8音同時発音時のレンダリング時間とバッファ余裕を測定する。 (測定の仕組みは完了。状態表示の`render_us`)
 
-## 13. 初期版の完了条件
+効果音、ボイスの論理的な割り当て、PCMの拡張は[game-sound.md](game-sound.md)の段階で進める。
+
+## 12. 初期版の完了条件
 
 - PCM5102Aから安定したステレオ音声が出力され、LRCKを32kHzと実測できる。
 - BCKが1.024MHzで、I2Sのチャンネルとデータ位置が正しい。
@@ -397,17 +312,15 @@ MMLの解析とスケジューリング負荷は十分に小さい。
 - 8音同時発音をDMA枯渇なしで継続できる。
 - 32bit位相増分による音程が時間経過に対して安定している。
 - ADSRとパンの変更で積算値のラップやステレオ破損が起きない。
-- MIDI入力回路を通したNote On/Offが動作する。
-- コンソールから送ったMMLが音声サンプルカウンター基準のテンポで演奏される。
-- USB CDC状態表示で発音数、アンダーラン回数、出力クリップ回数を確認できる。
+- CYDのパケット（またはコンソールの`PKT`）で送ったNote On/Offが動作する。
+- USB CDC状態表示で発音数、アンダーラン回数、出力クリップ回数、レンダリング時間を確認できる。
 
-## 14. 実機確認後に決める項目
+## 13. 実機確認後に決める項目
 
 - 高音域の折り返しノイズを抑える帯域別ウェーブテーブル
 - 任意長PCM波形、ループ位置、基準音程
 - ボイスごとのフィルターとモジュレーション
 - エフェクトとソフトリミッター
 - USB MIDI
-- 複数MMLトラックとMML構文の拡張
 - 音声レンダリングの第2コアへの移動
 - 最終的な音量正規化と聴感上のレベル調整

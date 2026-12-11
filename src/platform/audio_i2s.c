@@ -33,13 +33,19 @@ static int dma_channels[2];
 static uint32_t dma_buffers[2][I2S_DMA_FRAMES];
 
 static synth_engine_t engine;
-static bool audio_initialized;
-static volatile bool test_tone_enabled;
-static volatile uint8_t test_tone_note = TEST_TONE_INITIAL_NOTE;
 static volatile uint32_t dma_interrupt_count;
 static volatile uint32_t underrun_count;
 static volatile uint32_t rendered_sample_frames;
 static uint32_t actual_pio_clock_hz;
+
+// Render time of one buffer, measured with the 1 MHz system timer
+// (time_us_32(), 1 us resolution). Written only by the DMA interrupt, except
+// that audio_i2s_reset_render_max() clears the maximum with interrupts off.
+// The average is an exponential moving average with weight 1/16, kept in
+// Q4 (avg_q4 = 16 * average) so it needs only shifts.
+#define RENDER_AVG_SHIFT 4u
+static volatile uint32_t render_us_max;
+static volatile uint32_t render_us_avg_q4;
 
 static void render_buffer(uint32_t *buffer) {
     synth_engine_render(&engine, buffer, I2S_DMA_FRAMES);
@@ -47,7 +53,14 @@ static void render_buffer(uint32_t *buffer) {
 }
 
 static void prepare_completed_dma_channel(uint buffer_index) {
+    const uint32_t start_us = time_us_32();
     render_buffer(dma_buffers[buffer_index]);
+    const uint32_t elapsed_us = time_us_32() - start_us;
+    if (elapsed_us > render_us_max) {
+        render_us_max = elapsed_us;
+    }
+    render_us_avg_q4 = render_us_avg_q4 - (render_us_avg_q4 >> RENDER_AVG_SHIFT) +
+                       elapsed_us;
 
     const int channel = dma_channels[buffer_index];
     dma_channel_set_read_addr(channel, dma_buffers[buffer_index], false);
@@ -110,11 +123,6 @@ void audio_i2s_init(void) {
 
     synth_engine_init(&engine);
 
-    audio_initialized = true;
-    if (test_tone_enabled) {
-        synth_engine_note_on(&engine, 0u, test_tone_note, 127u, 64u, 0u, true);
-    }
-
     audio_sm = pio_claim_unused_sm(audio_pio, true);
     const uint offset = pio_add_program(audio_pio, &i2s_tx_program);
 
@@ -155,23 +163,6 @@ void audio_i2s_init(void) {
 
     dma_start_channel_mask(1u << dma_channels[0]);
     pio_sm_set_enabled(audio_pio, audio_sm, true);
-}
-
-void audio_i2s_voice_note_on_adsr(uint8_t voice_index,
-                                  uint8_t midi_note,
-                                  uint8_t velocity,
-                                  uint8_t pan,
-                                  uint8_t waveform,
-                                  bool adsr_enabled) {
-    const uint32_t interrupt_state = save_and_disable_interrupts();
-    synth_engine_note_on(&engine,
-                         voice_index,
-                         midi_note,
-                         velocity,
-                         pan,
-                         waveform,
-                         adsr_enabled);
-    restore_interrupts(interrupt_state);
 }
 
 void audio_i2s_voice_note_on_patch(uint8_t voice_index,
@@ -238,34 +229,9 @@ void audio_i2s_percussion_all_off(void) {
     restore_interrupts(interrupt_state);
 }
 
-void audio_i2s_set_test_tone_enabled(bool enabled) {
-    const bool changed = test_tone_enabled != enabled;
-    test_tone_enabled = enabled;
-    if (!audio_initialized || !changed) {
-        return;
-    }
-
+void audio_i2s_reset_render_max(void) {
     const uint32_t interrupt_state = save_and_disable_interrupts();
-    if (enabled) {
-        synth_engine_note_on(&engine, 0u, test_tone_note, 127u, 64u, 0u, true);
-    } else {
-        synth_engine_note_off(&engine, 0u);
-    }
-    restore_interrupts(interrupt_state);
-}
-
-void audio_i2s_set_test_tone_note(uint8_t midi_note) {
-    if (midi_note >= SYNTH_MIDI_NOTE_COUNT) {
-        midi_note = SYNTH_MIDI_NOTE_COUNT - 1u;
-    }
-
-    test_tone_note = midi_note;
-    if (!audio_initialized || !test_tone_enabled) {
-        return;
-    }
-
-    const uint32_t interrupt_state = save_and_disable_interrupts();
-    synth_engine_set_voice_note(&engine, 0u, midi_note);
+    render_us_max = 0u;
     restore_interrupts(interrupt_state);
 }
 
@@ -280,11 +246,9 @@ audio_i2s_status_t audio_i2s_get_status(void) {
         .active_voice_count = synth_engine_active_voice_count(&engine),
         .active_percussion_count =
             synth_engine_active_percussion_count(&engine),
-        .test_tone_enabled = test_tone_enabled,
-        .test_tone_note = test_tone_note,
-        .envelope_stage = engine.voices[0].envelope.stage,
-        .envelope_level_q15 =
-            (uint16_t)synth_adsr_level_q15(&engine.voices[0].envelope),
+        .render_us_max = render_us_max,
+        .render_us_avg = render_us_avg_q4 >> RENDER_AVG_SHIFT,
+        .render_budget_us = AUDIO_RENDER_BUDGET_US,
     };
     restore_interrupts(interrupt_state);
     return status;
