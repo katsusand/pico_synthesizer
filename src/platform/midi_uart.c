@@ -5,8 +5,8 @@
 #include "hardware/uart.h"
 
 #include "audio_i2s.h"
+#include "cyd_dispatch.h"
 #include "cyd_packet.h"
-#include "midi_parser.h"
 #include "midi_synth.h"
 
 #if MIDI_UART_INDEX == 0u
@@ -24,7 +24,7 @@ static_assert((MIDI_RX_RING_SIZE & (MIDI_RX_RING_SIZE - 1u)) == 0u,
 // API. Voice allocation and message handling live in midi_synth.c.
 //
 // The UART interrupt moves bytes from the 32-byte hardware FIFO into a ring
-// buffer, so the main loop may be busy for a while (MML parsing, USB output)
+// buffer, so the main loop may be busy for a while (USB output)
 // without losing input. The ring has one producer (the interrupt) and one
 // consumer (the main loop).
 
@@ -34,11 +34,10 @@ static volatile uint32_t rx_tail; // written by the main loop
 static volatile uint32_t rx_uart_errors;
 static volatile uint32_t rx_overflows;
 
-static midi_parser_t parser;
+static cyd_dispatch_t dispatch;
 static midi_synth_t synth;
-#if SYNTH_INPUT_CYD_PACKETS
 static cyd_packet_decoder_t packet_decoder;
-#endif
+static uint32_t last_advance_frames; // audio_i2s_sample_frames() at the last advance
 
 static void __isr midi_uart_irq_handler(void) {
     uart_hw_t *const hw = uart_get_hw(MIDI_UART_INSTANCE);
@@ -94,6 +93,52 @@ static void output_note_on(void *context,
                                   bend_range_semitones);
 }
 
+static void output_resume(void *context,
+                          uint8_t voice_index,
+                          uint8_t midi_note,
+                          uint8_t velocity,
+                          uint8_t pan,
+                          const synth_patch_t *patch,
+                          uint16_t gain_q15,
+                          int16_t pitch_bend,
+                          uint8_t bend_range_semitones,
+                          const synth_adsr_t *envelope_state) {
+    (void)context;
+    audio_i2s_voice_resume_patch(voice_index,
+                                 midi_note,
+                                 velocity,
+                                 pan,
+                                 patch,
+                                 gain_q15,
+                                 pitch_bend,
+                                 bend_range_semitones,
+                                 envelope_state);
+}
+
+static void output_voice_cut(void *context, uint8_t voice_index) {
+    (void)context;
+    audio_i2s_voice_cut(voice_index);
+}
+
+static void output_se_start(void *context,
+                            uint8_t voice_index,
+                            const synth_se_layer_t *layer,
+                            int16_t pitch_offset_q8,
+                            uint16_t gain_q15,
+                            uint8_t pan) {
+    (void)context;
+    audio_i2s_voice_se_start(voice_index,
+                             layer,
+                             pitch_offset_q8,
+                             gain_q15,
+                             pan);
+}
+
+static bool output_voice_active(void *context, uint8_t voice_index) {
+    (void)context;
+    return audio_i2s_voice_is_active(voice_index);
+}
+
 static void output_set_gain(void *context,
                             uint8_t voice_index,
                             uint16_t gain_q15) {
@@ -117,11 +162,11 @@ static void output_set_pitch_bend(void *context,
 }
 
 static void output_percussion_trigger(void *context,
-                                      percussion_sound_t sound,
+                                      uint8_t pcm_id,
                                       uint8_t velocity,
                                       uint8_t pan) {
     (void)context;
-    audio_i2s_percussion_trigger(sound, velocity, pan);
+    audio_i2s_percussion_trigger(pcm_id, velocity, pan);
 }
 
 static void output_percussion_all_off(void *context) {
@@ -129,73 +174,50 @@ static void output_percussion_all_off(void *context) {
     audio_i2s_percussion_all_off();
 }
 
+static void output_pcm_se_start(void *context,
+                                uint8_t pcm_id,
+                                uint16_t gain_q15,
+                                uint8_t pan) {
+    (void)context;
+    audio_i2s_pcm_se_start(pcm_id, gain_q15, pan);
+}
+
+static void output_pcm_se_stop(void *context) {
+    (void)context;
+    audio_i2s_pcm_se_stop();
+}
+
+static bool output_pcm_se_active(void *context) {
+    (void)context;
+    return audio_i2s_pcm_se_is_active();
+}
+
 static const midi_synth_output_t audio_output = {
     .context = NULL,
     .note_on = output_note_on,
     .note_off = output_note_off,
+    .resume = output_resume,
+    .voice_cut = output_voice_cut,
+    .se_start = output_se_start,
+    .voice_active = output_voice_active,
     .set_gain = output_set_gain,
     .set_pitch_bend = output_set_pitch_bend,
     .percussion_trigger = output_percussion_trigger,
     .percussion_all_off = output_percussion_all_off,
+    .pcm_se_start = output_pcm_se_start,
+    .pcm_se_stop = output_pcm_se_stop,
+    .pcm_se_active = output_pcm_se_active,
 };
 
-typedef struct {
-    void (*before_first_message)(void);
-    bool handled;
-    bool notified;
-} poll_state_t;
-
-static void notify_input(poll_state_t *state) {
-    if (!state->notified && state->before_first_message != NULL) {
-        state->before_first_message();
-    }
-    state->notified = true;
+bool midi_dispatch_packet_data(const uint8_t *data, uint8_t length) {
+    return cyd_dispatch_packet_data(&dispatch, data, length);
 }
 
-static void feed_midi_byte(poll_state_t *state, uint8_t byte) {
-    midi_message_t message;
-    if (midi_parser_feed(&parser, byte, &message)) {
-        ++synth.status.received_messages;
-        notify_input(state);
-        state->handled = midi_synth_dispatch(&synth, &message) ||
-                         state->handled;
-    }
-}
-
-#if SYNTH_INPUT_CYD_PACKETS
-static void handle_packet(poll_state_t *state,
-                          const cyd_packet_decoder_t *packet) {
-    if (packet->data_len == 0u) {
-        ++synth.status.packet_errors;
-        return;
-    }
-    switch (packet->data[0]) {
-        case CYD_PACKET_CMD_MIDI:
-            ++synth.status.packets;
-            // Running status is valid only inside one packet, so a lost
-            // packet cannot corrupt the next one.
-            midi_parser_init(&parser);
-            for (uint8_t i = 1u; i < packet->data_len; ++i) {
-                feed_midi_byte(state, packet->data[i]);
-            }
-            midi_parser_init(&parser);
-            break;
-        case CYD_PACKET_CMD_RESET:
-            ++synth.status.packets;
-            notify_input(state);
-            midi_parser_init(&parser);
-            midi_synth_reset(&synth);
-            break;
-        default:
-            ++synth.status.packet_errors;
-            break;
-    }
-}
-
-static void feed_byte(poll_state_t *state, uint8_t byte) {
+static void feed_byte(uint8_t byte) {
     switch (cyd_packet_decoder_feed(&packet_decoder, byte)) {
         case CYD_PACKET_ACCEPTED:
-            handle_packet(state, &packet_decoder);
+            midi_dispatch_packet_data(packet_decoder.data,
+                                      packet_decoder.data_len);
             break;
         case CYD_PACKET_ERR_SUM:
         case CYD_PACKET_ERR_LENGTH:
@@ -205,18 +227,12 @@ static void feed_byte(poll_state_t *state, uint8_t byte) {
             break;
     }
 }
-#else
-static void feed_byte(poll_state_t *state, uint8_t byte) {
-    feed_midi_byte(state, byte);
-}
-#endif
 
 void midi_init(void) {
-    midi_parser_init(&parser);
     midi_synth_init(&synth, &audio_output);
-#if SYNTH_INPUT_CYD_PACKETS
+    cyd_dispatch_init(&dispatch, &synth);
     cyd_packet_decoder_init(&packet_decoder);
-#endif
+    last_advance_frames = audio_i2s_sample_frames();
 
     uart_init(MIDI_UART_INSTANCE, MIDI_UART_BAUD_RATE);
     uart_set_format(MIDI_UART_INSTANCE, 8u, 1u, UART_PARITY_NONE);
@@ -233,28 +249,25 @@ void midi_init(void) {
     uart_set_irqs_enabled(MIDI_UART_INSTANCE, true, false);
 }
 
-bool midi_poll(void (*before_first_message)(void)) {
-    poll_state_t state = {
-        .before_first_message = before_first_message,
-        .handled = false,
-        .notified = false,
-    };
+// Tells midi_synth how many sample frames were rendered since the last call,
+// so that it advances the envelopes of notes that have no voice. The unsigned
+// difference stays right when the 32-bit counter wraps.
+static void midi_advance(void) {
+    const uint32_t now = audio_i2s_sample_frames();
+    const uint32_t frames = now - last_advance_frames;
+    last_advance_frames = now;
+    if (frames != 0u) {
+        midi_synth_advance(&synth, frames);
+    }
+}
+
+void midi_poll(void) {
+    midi_advance();
     uint8_t byte;
     while (rx_pop(&byte)) {
         ++synth.status.received_bytes;
-        feed_byte(&state, byte);
+        feed_byte(byte);
     }
-    return state.handled;
-}
-
-bool midi_has_active_notes(void) {
-    const audio_i2s_status_t audio_status = audio_i2s_get_status();
-    return synth.status.active_note_count != 0u ||
-           audio_status.active_percussion_count != 0u;
-}
-
-void midi_all_notes_off(void) {
-    midi_synth_all_notes_off(&synth);
 }
 
 midi_status_t midi_get_status(void) {

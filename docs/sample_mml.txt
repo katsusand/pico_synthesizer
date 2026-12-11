@@ -1,5 +1,0 @@
-MML[
-    "DRUM t180v32l8 r2 BD BD SD BD BD BD SD BD BD BD SD BD BD BD SD BD BD BD SD BD BD BD SD BD BD BD SD BD BD BD SD BD BD BD SD BD BD BD SD BD ",
-    "w3 t180v72q4l8o1 ra>c4 dddddddd dddc4 ccc dddddddd dddc4ccc< b-b-b-b-b-b-b-b- b-b-b-a4aaa",
-    "w1 t180v72q8l8 ra>c4 dcdr4<a4 >f4ede4dcr dcdr4>d4< a4gfg4fe4 fef4r >d4< f4fe4f4g4 fef4r >d4< f4fe4f4g4"
-]

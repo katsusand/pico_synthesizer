@@ -10,16 +10,16 @@
 typedef struct {
     int16_t initial_predictor;
     uint8_t initial_step_index;
-    uint16_t sample_count;
+    uint32_t sample_count;
     const uint8_t *data;
-    uint16_t data_size;
+    uint32_t data_size;
 } ima_adpcm_clip_t;
 
 typedef struct {
     const ima_adpcm_clip_t *clip;
     int32_t predictor;
     uint8_t step_index;
-    uint16_t sample_index;
+    uint32_t sample_index;
 } ima_adpcm_decoder_t;
 
 void ima_adpcm_decoder_init(ima_adpcm_decoder_t *decoder,
