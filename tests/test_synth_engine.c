@@ -763,7 +763,7 @@ static void test_wave_10_variable_duty(void) {
     assert(synth_patch_get(10u)->waveform == 0u);
     assert(synth_patch_get(10u)->sustain_q15 == 0u);
     assert(synth_patch_get(19u)->waveform == 9u);
-    assert(synth_patch_get(22u) == synth_patch_get(0u));
+    assert(synth_patch_get(SYNTH_PATCH_COUNT) == synth_patch_get(0u));
 }
 
 static void test_se_voice_ignores_midi_voice_commands(void) {

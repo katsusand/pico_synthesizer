@@ -88,53 +88,6 @@ static void envelope_configure(synth_adsr_t *envelope,
     }
 }
 
-static int32_t render_waveform_value(uint8_t waveform,
-                                     uint32_t index,
-                                     uint32_t variable_pulse_high_length) {
-    if (waveform == 0u) {
-        return waveform_sine[index];
-    }
-
-    if (waveform == SYNTH_WAVEFORM_VARIABLE_PULSE) {
-        return index < variable_pulse_high_length
-                   ? (int32_t)SYNTH_PULSE_PEAK_LEVEL
-                   : -(int32_t)SYNTH_PULSE_PEAK_LEVEL;
-    }
-
-    if (waveform <= 3u) {
-        // A bipolar pulse's RMS equals its peak, while a sine's RMS is
-        // peak/sqrt(2). Use a lower pulse peak so both families have
-        // comparable loudness. Linear interpolation below limits the edge
-        // discontinuity to one output sample.
-        const uint32_t high_length = SYNTH_WAVETABLE_SIZE >> waveform;
-        return index < high_length ? (int32_t)SYNTH_PULSE_PEAK_LEVEL
-                                   : -(int32_t)SYNTH_PULSE_PEAK_LEVEL;
-    }
-
-    if (waveform == 4u) {
-        // Triangle: four linear segments over one cycle. The divisors are
-        // powers of two so the renderer remains multiply/shift only.
-        if (index < 256u) {
-            return -2047 + ((int32_t)index * 4094 >> 8);
-        }
-        if (index < 512u) {
-            return 2047 - ((int32_t)(index - 256u) * 4094 >> 8);
-        }
-        if (index < 768u) {
-            return -2047 + ((int32_t)(index - 512u) * 4094 >> 8);
-        }
-        return 2047 - ((int32_t)(index - 768u) * 4094 >> 8);
-    }
-
-    if (waveform == 5u) {
-        // Rising saw: one ramp with a single wraparound edge per cycle.
-        return -2047 + ((int32_t)index * 4094 >> 10);
-    }
-
-    // Falling saw: the same waveform with the phase direction reversed.
-    return 2047 - ((int32_t)index * 4094 >> 10);
-}
-
 static int16_t render_white_noise_sample(synth_voice_t *voice) {
     uint32_t state = voice->noise_state;
     state ^= state << 13;
@@ -166,6 +119,15 @@ static int16_t render_psg_noise_sample(synth_voice_t *voice, bool short_mode) {
                               : (int16_t)-(int16_t)SYNTH_PULSE_PEAK_LEVEL;
 }
 
+// Resolves a waveform number (invalid -> 0) to the voice's waveform and, for a
+// table waveform, its table pointer, so that the render loop does not look it
+// up per sample.
+static void voice_set_waveform(synth_voice_t *voice, uint8_t waveform) {
+    const synth_waveform_t *entry = synth_waveform_get(waveform);
+    voice->waveform = waveform < SYNTH_WAVEFORM_COUNT ? waveform : 0u;
+    voice->table = entry->table;
+}
+
 static int16_t render_voice_sample(synth_voice_t *voice) {
     if (voice->waveform == SYNTH_WAVEFORM_WHITE_NOISE) {
         return render_white_noise_sample(voice);
@@ -184,10 +146,18 @@ static int16_t render_voice_sample(synth_voice_t *voice) {
     // remains 12-bit, and the intermediate product fits comfortably in int32_t.
     const uint32_t fraction =
         (voice->phase >> (SYNTH_PHASE_FRACTION_BITS - 15u)) & 0x7fffu;
-    const int32_t sample0 = render_waveform_value(
-        voice->waveform, index, voice->duty_high_length);
-    const int32_t next_sample = render_waveform_value(
-        voice->waveform, next_index, voice->duty_high_length);
+    int32_t sample0;
+    int32_t next_sample;
+    if (voice->table != NULL) {
+        sample0 = voice->table[index];
+        next_sample = voice->table[next_index];
+    } else {
+        // Variable pulse (the only computed waveform left here). Linear
+        // interpolation limits each edge to one output sample.
+        const int32_t peak = (int32_t)SYNTH_PULSE_PEAK_LEVEL;
+        sample0 = index < voice->duty_high_length ? peak : -peak;
+        next_sample = next_index < voice->duty_high_length ? peak : -peak;
+    }
     const int32_t delta = next_sample - sample0;
     const int32_t interpolated = sample0 + ((delta * (int32_t)fraction) >> 15);
 
@@ -253,7 +223,7 @@ static void voice_note_on(synth_voice_t *voice,
     voice->pan_left_gain_q15 = pan_gain_q15(127u - pan);
     voice->pan_right_gain_q15 = pan_gain_q15(pan);
     voice->note = midi_note;
-    voice->waveform = waveform < SYNTH_WAVEFORM_COUNT ? waveform : 0u;
+    voice_set_waveform(voice, waveform);
     voice_set_pitch_bend(voice,
                          SYNTH_MIDI_PITCH_BEND_CENTER,
                          SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES);
@@ -363,7 +333,7 @@ static void se_update_pitch(synth_voice_t *voice) {
     if (se->vib_depth != 0u) {
         const uint32_t index = se->vib_phase >> (32u - SYNTH_WAVETABLE_BITS);
         // depth is 1/16 semitone = 16/256; the sine peaks at 2047 (~2^11).
-        vibrato_q8 = ((int32_t)waveform_sine[index] * (int32_t)se->vib_depth *
+        vibrato_q8 = ((int32_t)synth_wavetables[0][index] * (int32_t)se->vib_depth *
                       16) >> 11;
     }
     voice->phase_increment = synth_pitch_q8_to_phase_increment(
@@ -534,8 +504,7 @@ void synth_engine_resume_patch(synth_engine_t *engine,
     voice->pan_left_gain_q15 = pan_gain_q15(127u - pan);
     voice->pan_right_gain_q15 = pan_gain_q15(pan);
     voice->note = midi_note;
-    voice->waveform =
-        patch->waveform < SYNTH_WAVEFORM_COUNT ? patch->waveform : 0u;
+    voice_set_waveform(voice, patch->waveform);
     voice_set_pitch_bend(voice, pitch_bend, bend_range_semitones);
     voice->fade_remaining = (uint8_t)SYNTH_RESUME_FADE_FRAMES;
     voice->active = true;
@@ -584,7 +553,7 @@ void synth_engine_se_start(synth_engine_t *engine,
                                             : gain_q15;
     voice->pan_left_gain_q15 = pan_gain_q15(127u - pan);
     voice->pan_right_gain_q15 = pan_gain_q15(pan);
-    voice->waveform = layer->wave < SYNTH_WAVEFORM_COUNT ? layer->wave : 0u;
+    voice_set_waveform(voice, layer->wave);
     voice->pitch_bend = SYNTH_MIDI_PITCH_BEND_CENTER;
     voice->bend_range_semitones = SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES;
 

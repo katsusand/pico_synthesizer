@@ -84,6 +84,7 @@ typedef struct {
     uint16_t pan_right_gain_q15;
     uint8_t note;
     uint8_t waveform;
+    const int16_t *table;  // wavetable of a TABLE waveform (else NULL)
     int16_t pitch_bend;
     uint8_t bend_range_semitones;
     uint32_t noise_state;  // white noise (xorshift)

@@ -14,7 +14,7 @@ cc_flags=(-std=c11 -Wall -Wextra -Werror -g -O1
 # Sources under src/; the platform layer needs the Pico SDK and is not tested.
 engine_sources=(synth/synth_engine.c synth/synth_patches.c synth/synth_adsr.c
                 synth/synth_pitch.c synth/synth_se.c synth/synth_lpf.c
-                synth/waveforms.c synth/pcm_samples.c synth/ima_adpcm.c)
+                synth/waveforms.c synth/wavetables.c synth/pcm_samples.c synth/ima_adpcm.c)
 
 build_and_run() {
     local name="$1"
@@ -35,6 +35,7 @@ build_and_run test_synth_adsr tests/test_synth_adsr.c synth/synth_adsr.c
 build_and_run test_synth_pitch tests/test_synth_pitch.c synth/synth_pitch.c
 build_and_run test_ima_adpcm tests/test_ima_adpcm.c synth/ima_adpcm.c \
     synth/pcm_samples.c
+build_and_run test_waveforms tests/test_waveforms.c "${engine_sources[@]}"
 build_and_run test_synth_engine tests/test_synth_engine.c \
     "${engine_sources[@]}"
 build_and_run test_midi_synth tests/test_midi_synth.c input/midi_synth.c \
@@ -42,6 +43,16 @@ build_and_run test_midi_synth tests/test_midi_synth.c input/midi_synth.c \
 build_and_run test_synth_se tests/test_synth_se.c input/midi_synth.c \
     "${engine_sources[@]}"
 build_and_run test_cyd_packet tests/test_cyd_packet.c input/cyd_packet.c
+
+# The committed wavetables must be what the generator makes now.
+python3 -I "$root/tools/generate_wavetables.py" --out-dir "$out/wavetables" \
+    2>/dev/null
+for f in wavetables.c wavetables.h; do
+    cmp "$out/wavetables/$f" "$root/src/synth/$f" || {
+        echo "src/synth/$f is not up to date: run tools/generate_wavetables.py" >&2
+        exit 1
+    }
+done
 
 # render_wav: build with sanitizers, then compare the FNV-1a 64 of the sample
 # bytes (--hash) with fixed values, and check that bad input fails.

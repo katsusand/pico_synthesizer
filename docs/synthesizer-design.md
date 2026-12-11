@@ -59,9 +59,17 @@ RP2040を使用した波形メモリー方式シンセサイザーの初期設�
 初期波形は1周期分、1,024エントリー固定とする。
 各値は`int16_t`へ格納するが、有効値はsigned 12bitの範囲に限定する。
 12bitパック形式は使用せず、16bit境界で読み出せる単純さと速度を優先する。
-初期版の波形番号は`W0`サイン波、`W1` 1/2、`W2` 1/4、`W3` 1/8デューティの
-パルス波、`W4`三角波、`W5`上昇鋸波、`W6`下降鋸波、`W7`ホワイトノイズとする。
-周期波形は位相から整数演算で生成し、サイン波と同じ線形補間経路を通す。
+波形は、波形番号で引くレジストリー（`src/synth/waveforms.[ch]`のconst配列）で管理する。
+各エントリーは種類（`TABLE`、ホワイトノイズ、PSG風ノイズ長・短周期、可変デューティのパルス）、
+`TABLE`のときのテーブルへのポインター、名前を持つ。番号は音色と効果音の契約なので、
+`W0`サイン波、`W1` 1/2、`W2` 1/4、`W3` 1/8デューティのパルス波、`W4`三角波、
+`W5`上昇鋸波、`W6`下降鋸波、`W7`ホワイトノイズ、`W8`、`W9` PSG風ノイズ、
+`W10`可変パルスは動かさない。W0〜W6と、W11以上は1,024点のテーブルで、
+`tools/generate_wavetables.py`が`src/synth/wavetables.[ch]`を生成する
+（W0〜W6は従来の式の値とビットまで同じ）。波形の足し方は[wavetables.md](wavetables.md)。
+`TABLE`の波形は、ボイスが発音時（効果音は開始時）にテーブルのポインターを持ち、
+レンダリングでは、ポインターからの読み出しと線形補間だけを行う（分岐で波形を
+計算しない）。ノイズと可変パルスは従来どおり、レンダリングの中で計算する。
 ホワイトノイズは各ボイスのXorshift32状態から毎サンプル生成し、補間しない。
 パルス波のピークは1448とし、サイン波と実効音量を揃える。
 
@@ -161,7 +169,7 @@ Release途中の再発音は現在レベルからAttackへ移行し、不連続�
 | --- | --- | --- |
 | `src/main.c` | 起動、USB CDCのコンソール（`PKT`、`SE`、`RESET`）、状態表示 | 使う |
 | `src/platform/` | `audio_i2s`（PIO I2S、DMAダブルバッファ、DMA割り込みからのレンダリングとその時間の測定、割り込み禁止区間での`synth_engine`呼び出し）、`midi_uart`（UART受信の割り込みとリングバッファ、CYDパケットの処理、`midi_synth`の出力を`audio_i2s`へつなぐ）、`i2s_tx.pio`、`board_config.h`（ピン、UART、DMAバッファ） | 使う |
-| `src/synth/` | `synth_engine`（ボイス、パーカッションボイス、ミキサー、レンダリング）、`synth_patches`（音色表）、`synth_adsr`、`synth_pitch`、`waveforms`、`pcm_samples`（PCMのサンプルの表）、`ima_adpcm`、`synth_config.h`（音の設定） | 使わない |
+| `src/synth/` | `synth_engine`（ボイス、パーカッションボイス、ミキサー、レンダリング）、`synth_patches`（音色表）、`synth_adsr`、`synth_pitch`、`waveforms`（波形のレジストリー）、`wavetables`（生成した波形テーブル）、`pcm_samples`（PCMのサンプルの表）、`ima_adpcm`、`synth_config.h`（音の設定） | 使わない |
 | `src/input/` | `midi_synth`（MIDIチャンネルメッセージの処理、ボイス確保とスティール、チャンネル別ピッチベンド、チャンネル10のドラム）、`midi_parser`、`cyd_packet` | 使わない |
 
 ゲーム用の設計（入力、チャンネル、効果音、ボイスの割り当て）は[game-sound.md](game-sound.md)にある。

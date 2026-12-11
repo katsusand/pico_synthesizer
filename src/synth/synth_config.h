@@ -1,6 +1,8 @@
 #ifndef SYNTH_CONFIG_H
 #define SYNTH_CONFIG_H
 
+#include "wavetables.h"
+
 // Sound settings shared by the synth core, the MIDI handling and the
 // host tests. Pins and other board settings are in platform/board_config.h.
 
@@ -22,13 +24,18 @@
 // within the signed 16-bit output range before the final safety clamp.
 #define SYNTH_VOICE_MIX_GAIN_Q15   8192u // 0.25 in Q1.15
 #define SYNTH_PERCUSSION_MIX_GAIN_Q15 4096u // 0.125 in Q1.15
-// Waveforms: 0 sine, 1..3 pulse (1/2, 1/4, 1/8), 4 triangle, 5 rising saw,
-// 6 falling saw, 7 white noise, 8 PSG noise (15-bit LFSR, long period),
-// 9 PSG noise (short period, metallic). PSG noise is clocked at 16x the note
-// frequency, so the note number sets its colour.
+// Waveforms. The numbers are a contract: Programs and sound effect layers use
+// them. 0 sine, 1..3 pulse (1/2, 1/4, 1/8), 4 triangle, 5 rising saw,
+// 6 falling saw (all tables), 7 white noise, 8 PSG noise (15-bit LFSR, long
+// period), 9 PSG noise (short period, metallic). PSG noise is clocked at 16x
+// the note frequency, so the note number sets its colour.
 // 10 pulse with a variable duty (sound effects set it per voice; a melodic
 // patch uses SYNTH_VARIABLE_PULSE_DEFAULT_DUTY).
-#define SYNTH_WAVEFORM_COUNT        11u
+// 11 and up: tables made by tools/generate_wavetables.py (wavetables.h).
+// The registry is in waveforms.[ch].
+#define SYNTH_WAVEFORM_FIRST_EXTRA   11u
+#define SYNTH_WAVEFORM_COUNT        (SYNTH_WAVEFORM_FIRST_EXTRA + \
+                                     SYNTH_WAVETABLE_EXTRA_COUNT)
 #define SYNTH_WAVEFORM_VARIABLE_PULSE 10u
 // Duty of wave 10 as a fraction of the period, in 1/256 (128 = 50%).
 #define SYNTH_VARIABLE_PULSE_DEFAULT_DUTY 128u

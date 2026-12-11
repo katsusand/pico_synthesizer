@@ -52,6 +52,7 @@ add_executable(pico_synthesizer
         src/synth/synth_pitch.c
         src/synth/synth_se.c
         src/synth/waveforms.c
+        src/synth/wavetables.c
 )
 
 pico_set_program_name(pico_synthesizer "pico_synthesizer")
