@@ -5,8 +5,8 @@
 #include "hardware/uart.h"
 
 #include "audio_i2s.h"
+#include "cyd_dispatch.h"
 #include "cyd_packet.h"
-#include "midi_parser.h"
 #include "midi_synth.h"
 
 #if MIDI_UART_INDEX == 0u
@@ -34,7 +34,7 @@ static volatile uint32_t rx_tail; // written by the main loop
 static volatile uint32_t rx_uart_errors;
 static volatile uint32_t rx_overflows;
 
-static midi_parser_t parser;
+static cyd_dispatch_t dispatch;
 static midi_synth_t synth;
 static cyd_packet_decoder_t packet_decoder;
 static uint32_t last_advance_frames; // audio_i2s_sample_frames() at the last advance
@@ -209,52 +209,8 @@ static const midi_synth_output_t audio_output = {
     .pcm_se_active = output_pcm_se_active,
 };
 
-static void feed_midi_byte(uint8_t byte) {
-    midi_message_t message;
-    if (midi_parser_feed(&parser, byte, &message)) {
-        ++synth.status.received_messages;
-        midi_synth_dispatch(&synth, &message);
-    }
-}
-
 bool midi_dispatch_packet_data(const uint8_t *data, uint8_t length) {
-    if (length == 0u || length > CYD_PACKET_MAX_DATA) {
-        ++synth.status.packet_errors;
-        return false;
-    }
-    switch (data[0]) {
-        case CYD_PACKET_CMD_MIDI:
-            ++synth.status.packets;
-            // Running status is valid only inside one packet, so a lost
-            // packet cannot corrupt the next one.
-            midi_parser_init(&parser);
-            for (uint8_t i = 1u; i < length; ++i) {
-                feed_midi_byte(data[i]);
-            }
-            midi_parser_init(&parser);
-            return true;
-        case CYD_PACKET_CMD_RESET:
-            ++synth.status.packets;
-            midi_parser_init(&parser);
-            midi_synth_reset(&synth);
-            return true;
-        case CYD_PACKET_CMD_SE_DEFINE:
-            // 72 slot offset bytes... (at least one byte)
-            if (length >= 4u &&
-                midi_synth_se_define(&synth,
-                                     data[1],
-                                     data[2],
-                                     &data[3],
-                                     (uint8_t)(length - 3u))) {
-                ++synth.status.packets;
-                return true;
-            }
-            ++synth.status.packet_errors;
-            return false;
-        default:
-            ++synth.status.packet_errors;
-            return false;
-    }
+    return cyd_dispatch_packet_data(&dispatch, data, length);
 }
 
 static void feed_byte(uint8_t byte) {
@@ -273,8 +229,8 @@ static void feed_byte(uint8_t byte) {
 }
 
 void midi_init(void) {
-    midi_parser_init(&parser);
     midi_synth_init(&synth, &audio_output);
+    cyd_dispatch_init(&dispatch, &synth);
     cyd_packet_decoder_init(&packet_decoder);
     last_advance_frames = audio_i2s_sample_frames();
 

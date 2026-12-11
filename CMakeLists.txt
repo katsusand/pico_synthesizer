@@ -39,6 +39,7 @@ add_executable(pico_synthesizer
         src/main.c
         src/platform/audio_i2s.c
         src/platform/midi_uart.c
+        src/input/cyd_dispatch.c
         src/input/cyd_packet.c
         src/input/midi_parser.c
         src/input/midi_synth.c

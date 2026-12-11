@@ -43,4 +43,43 @@ build_and_run test_synth_se tests/test_synth_se.c input/midi_synth.c \
     "${engine_sources[@]}"
 build_and_run test_cyd_packet tests/test_cyd_packet.c input/cyd_packet.c
 
+# render_wav: build with sanitizers, then compare the FNV-1a 64 of the sample
+# bytes (--hash) with fixed values, and check that bad input fails.
+render_out="$out/render_wav"
+RENDER_WAV_OUT="$render_out" bash "$root/tools/render_wav/build.sh" \
+    -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+example="$root/tools/render_wav/examples/sound.txt"
+
+expect_hash() {
+    local expected="$1"
+    shift
+    local actual
+    actual="$("$render_out" "$@" 2>/dev/null)"
+    if [ "$actual" != "$expected" ]; then
+        echo "render_wav $*: hash $actual, expected $expected" >&2
+        exit 1
+    fi
+}
+expect_hash 203eb5f9735cc683 --sound "$example" --hash
+expect_hash e49a1d11070d18af --se 2 --hash
+
+expect_failure() {
+    if "$render_out" "$@" >/dev/null 2>&1; then
+        echo "render_wav $* should have failed" >&2
+        exit 1
+    fi
+}
+bad="$out/bad_sound.txt"
+printf 't 100: 90 3C 64\nt 50: 80 3C 00\n' > "$bad"       # time goes back
+expect_failure --sound "$bad" --hash
+printf 't 0: 90 3C ZZ\n' > "$bad"                           # not hex
+expect_failure --sound "$bad" --hash
+printf 't 0: 55 01\n' > "$bad"                              # unknown first byte
+expect_failure --sound "$bad" --hash
+printf 'garbage\n' > "$bad"
+expect_failure --sound "$bad" --hash
+expect_failure --sound "$out/does_not_exist.txt" --hash
+expect_failure --se 64 --hash
+expect_failure --hash --bogus
+
 echo "all host tests passed"
