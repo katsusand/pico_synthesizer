@@ -186,6 +186,35 @@ void audio_i2s_voice_note_on_patch(uint8_t voice_index,
     restore_interrupts(interrupt_state);
 }
 
+void audio_i2s_voice_resume_patch(uint8_t voice_index,
+                                  uint8_t midi_note,
+                                  uint8_t velocity,
+                                  uint8_t pan,
+                                  const synth_patch_t *patch,
+                                  uint16_t gain_q15,
+                                  int16_t pitch_bend,
+                                  uint8_t bend_range_semitones,
+                                  const synth_adsr_t *envelope_state) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_resume_patch(&engine,
+                              voice_index,
+                              midi_note,
+                              velocity,
+                              pan,
+                              patch,
+                              gain_q15,
+                              pitch_bend,
+                              bend_range_semitones,
+                              envelope_state);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_voice_cut(uint8_t voice_index) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_voice_cut(&engine, voice_index);
+    restore_interrupts(interrupt_state);
+}
+
 void audio_i2s_voice_set_gain(uint8_t voice_index, uint16_t gain_q15) {
     const uint32_t interrupt_state = save_and_disable_interrupts();
     synth_engine_set_voice_gain(&engine, voice_index, gain_q15);
@@ -227,6 +256,11 @@ void audio_i2s_percussion_all_off(void) {
     const uint32_t interrupt_state = save_and_disable_interrupts();
     synth_engine_percussion_all_off(&engine);
     restore_interrupts(interrupt_state);
+}
+
+uint32_t audio_i2s_sample_frames(void) {
+    // A 32-bit aligned read is atomic on the RP2040.
+    return rendered_sample_frames;
 }
 
 void audio_i2s_reset_render_max(void) {

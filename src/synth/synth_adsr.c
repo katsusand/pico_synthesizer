@@ -138,6 +138,87 @@ uint32_t synth_adsr_process(synth_adsr_t *envelope) {
     return synth_adsr_level_q15(envelope);
 }
 
+void synth_adsr_advance(synth_adsr_t *envelope, uint32_t frames) {
+    assert(envelope != NULL);
+
+    // Each ramp stage takes `plain` samples that only move the level and one
+    // more sample that crosses the limit, exactly as synth_adsr_process()
+    // decides it. A stage with a zero step never ends.
+    while (frames > 0u) {
+        switch (envelope->stage) {
+            case SYNTH_ADSR_IDLE:
+                envelope->level_q16_16 = 0u;
+                return;
+
+            case SYNTH_ADSR_SUSTAIN:
+                envelope->level_q16_16 = envelope->sustain_level_q16_16;
+                return;
+
+            case SYNTH_ADSR_ATTACK: {
+                const uint32_t step = envelope->attack_step_q16_16;
+                const uint32_t limit = SYNTH_ADSR_LEVEL_MAX_Q16_16 - step;
+                if (envelope->level_q16_16 < limit) {
+                    if (step == 0u) {
+                        return;
+                    }
+                    const uint32_t plain =
+                        ceil_div_u32(limit - envelope->level_q16_16, step);
+                    if (frames <= plain) {
+                        envelope->level_q16_16 += frames * step;
+                        return;
+                    }
+                    frames -= plain;
+                }
+                --frames;
+                envelope->level_q16_16 = SYNTH_ADSR_LEVEL_MAX_Q16_16;
+                envelope->stage = SYNTH_ADSR_DECAY;
+                break;
+            }
+
+            case SYNTH_ADSR_DECAY: {
+                const uint32_t step = envelope->decay_step_q16_16;
+                const uint32_t limit = envelope->sustain_level_q16_16 + step;
+                if (envelope->level_q16_16 > limit) {
+                    if (step == 0u) {
+                        return;
+                    }
+                    const uint32_t plain =
+                        ceil_div_u32(envelope->level_q16_16 - limit, step);
+                    if (frames <= plain) {
+                        envelope->level_q16_16 -= frames * step;
+                        return;
+                    }
+                    frames -= plain;
+                }
+                --frames;
+                envelope->level_q16_16 = envelope->sustain_level_q16_16;
+                envelope->stage = SYNTH_ADSR_SUSTAIN;
+                break;
+            }
+
+            case SYNTH_ADSR_RELEASE: {
+                const uint32_t step = envelope->release_step_q16_16;
+                if (envelope->level_q16_16 > step) {
+                    if (step == 0u) {
+                        return;
+                    }
+                    const uint32_t plain =
+                        ceil_div_u32(envelope->level_q16_16 - step, step);
+                    if (frames <= plain) {
+                        envelope->level_q16_16 -= frames * step;
+                        return;
+                    }
+                    frames -= plain;
+                }
+                --frames;
+                envelope->level_q16_16 = 0u;
+                envelope->stage = SYNTH_ADSR_IDLE;
+                break;
+            }
+        }
+    }
+}
+
 uint32_t synth_adsr_level_q15(const synth_adsr_t *envelope) {
     assert(envelope != NULL);
     return envelope->level_q16_16 >> SYNTH_ADSR_FRACTION_BITS;

@@ -37,6 +37,7 @@ static volatile uint32_t rx_overflows;
 static midi_parser_t parser;
 static midi_synth_t synth;
 static cyd_packet_decoder_t packet_decoder;
+static uint32_t last_advance_frames; // audio_i2s_sample_frames() at the last advance
 
 static void __isr midi_uart_irq_handler(void) {
     uart_hw_t *const hw = uart_get_hw(MIDI_UART_INSTANCE);
@@ -92,6 +93,33 @@ static void output_note_on(void *context,
                                   bend_range_semitones);
 }
 
+static void output_resume(void *context,
+                          uint8_t voice_index,
+                          uint8_t midi_note,
+                          uint8_t velocity,
+                          uint8_t pan,
+                          const synth_patch_t *patch,
+                          uint16_t gain_q15,
+                          int16_t pitch_bend,
+                          uint8_t bend_range_semitones,
+                          const synth_adsr_t *envelope_state) {
+    (void)context;
+    audio_i2s_voice_resume_patch(voice_index,
+                                 midi_note,
+                                 velocity,
+                                 pan,
+                                 patch,
+                                 gain_q15,
+                                 pitch_bend,
+                                 bend_range_semitones,
+                                 envelope_state);
+}
+
+static void output_voice_cut(void *context, uint8_t voice_index) {
+    (void)context;
+    audio_i2s_voice_cut(voice_index);
+}
+
 static void output_set_gain(void *context,
                             uint8_t voice_index,
                             uint16_t gain_q15) {
@@ -131,6 +159,8 @@ static const midi_synth_output_t audio_output = {
     .context = NULL,
     .note_on = output_note_on,
     .note_off = output_note_off,
+    .resume = output_resume,
+    .voice_cut = output_voice_cut,
     .set_gain = output_set_gain,
     .set_pitch_bend = output_set_pitch_bend,
     .percussion_trigger = output_percussion_trigger,
@@ -191,6 +221,7 @@ void midi_init(void) {
     midi_parser_init(&parser);
     midi_synth_init(&synth, &audio_output);
     cyd_packet_decoder_init(&packet_decoder);
+    last_advance_frames = audio_i2s_sample_frames();
 
     uart_init(MIDI_UART_INSTANCE, MIDI_UART_BAUD_RATE);
     uart_set_format(MIDI_UART_INSTANCE, 8u, 1u, UART_PARITY_NONE);
@@ -207,7 +238,20 @@ void midi_init(void) {
     uart_set_irqs_enabled(MIDI_UART_INSTANCE, true, false);
 }
 
+// Tells midi_synth how many sample frames were rendered since the last call,
+// so that it advances the envelopes of notes that have no voice. The unsigned
+// difference stays right when the 32-bit counter wraps.
+static void midi_advance(void) {
+    const uint32_t now = audio_i2s_sample_frames();
+    const uint32_t frames = now - last_advance_frames;
+    last_advance_frames = now;
+    if (frames != 0u) {
+        midi_synth_advance(&synth, frames);
+    }
+}
+
 void midi_poll(void) {
+    midi_advance();
     uint8_t byte;
     while (rx_pop(&byte)) {
         ++synth.status.received_bytes;

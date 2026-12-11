@@ -27,6 +27,11 @@
 #define SYNTH_WAVEFORM_PSG_NOISE_SHORT 9u
 #define SYNTH_PULSE_PEAK_LEVEL     1448u // 2047 / sqrt(2), RMS-match sine
 
+// A voice resumed after being stolen fades in over 4 ms (128 frames at
+// 32 kHz); a power of two so that the render loop needs only a shift.
+#define SYNTH_RESUME_FADE_SHIFT    7u
+#define SYNTH_RESUME_FADE_FRAMES   (1u << SYNTH_RESUME_FADE_SHIFT)
+
 #define SYNTH_ADSR_ATTACK_MS       20u
 #define SYNTH_ADSR_DECAY_MS       180u
 #define SYNTH_ADSR_SUSTAIN_Q15  22937u // 70% of Q1.15 full scale

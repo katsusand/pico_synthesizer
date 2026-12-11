@@ -221,6 +221,7 @@ static void voice_note_on(synth_voice_t *voice,
     const bool was_active =
         voice->active && voice->envelope.stage != SYNTH_ADSR_IDLE;
     voice->note_off_pending = false;
+    voice->fade_remaining = 0u;
     if (!was_active) {
         voice->phase = 0u;
         voice->lfsr_state = 1u;
@@ -336,6 +337,50 @@ void synth_engine_note_on_patch(synth_engine_t *engine,
     voice_set_pitch_bend(voice, pitch_bend, bend_range_semitones);
 }
 
+void synth_engine_resume_patch(synth_engine_t *engine,
+                               uint8_t voice_index,
+                               uint8_t midi_note,
+                               uint8_t velocity,
+                               uint8_t pan,
+                               const synth_patch_t *patch,
+                               uint16_t gain_q15,
+                               int16_t pitch_bend,
+                               uint8_t bend_range_semitones,
+                               const synth_adsr_t *envelope_state) {
+    if (voice_index >= SYNTH_VOICE_COUNT ||
+        envelope_state->stage == SYNTH_ADSR_IDLE) {
+        return;
+    }
+    synth_voice_t *voice = &engine->voices[voice_index];
+    voice->note_off_pending = false;
+    voice->phase = 0u;
+    voice->lfsr_state = 1u;
+    voice->envelope = *envelope_state;
+    voice->velocity = velocity;
+    voice->gain_q15 = gain_q15;
+    voice->velocity_gain_q15 = voice_gain_q15(velocity, gain_q15);
+    voice->pan_left_gain_q15 = pan_gain_q15(127u - pan);
+    voice->pan_right_gain_q15 = pan_gain_q15(pan);
+    voice->note = midi_note;
+    voice->waveform =
+        patch->waveform < SYNTH_WAVEFORM_COUNT ? patch->waveform : 0u;
+    voice_set_pitch_bend(voice, pitch_bend, bend_range_semitones);
+    voice->fade_remaining = (uint8_t)SYNTH_RESUME_FADE_FRAMES;
+    voice->active = true;
+}
+
+void synth_engine_voice_cut(synth_engine_t *engine, uint8_t voice_index) {
+    if (voice_index >= SYNTH_VOICE_COUNT) {
+        return;
+    }
+    synth_voice_t *voice = &engine->voices[voice_index];
+    voice->note_off_pending = false;
+    voice->active = false;
+    voice->fade_remaining = 0u;
+    voice->envelope.level_q16_16 = 0u;
+    voice->envelope.stage = SYNTH_ADSR_IDLE;
+}
+
 void synth_engine_set_voice_gain(synth_engine_t *engine,
                                  uint8_t voice_index,
                                  uint16_t gain_q15) {
@@ -442,6 +487,16 @@ void synth_engine_render(synth_engine_t *engine,
 
             int32_t sample = render_voice_sample(voice);
             sample = (sample * (int32_t)envelope_q15) >> 15;
+            if (voice->fade_remaining != 0u) {
+                // Linear fade-in: 1/128 of full scale on the first frame up
+                // to full scale on the last one.
+                const int32_t fade_q15 =
+                    (int32_t)(SYNTH_RESUME_FADE_FRAMES + 1u -
+                              voice->fade_remaining)
+                    << (15u - SYNTH_RESUME_FADE_SHIFT);
+                sample = (sample * fade_q15) >> 15;
+                --voice->fade_remaining;
+            }
             sample = (sample * (int32_t)voice->velocity_gain_q15) >> 15;
             sample = (sample * (int32_t)SYNTH_VOICE_MIX_GAIN_Q15) >> 15;
             mix_left +=

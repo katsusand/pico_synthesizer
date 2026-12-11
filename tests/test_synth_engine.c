@@ -283,6 +283,79 @@ static void test_percussion(void) {
     assert(synth_engine_active_percussion_count(&engine) == 0u);
 }
 
+// A resumed voice continues from the given envelope state (no attack) and
+// fades in over SYNTH_RESUME_FADE_FRAMES frames.
+static void test_resume_with_fade_in(void) {
+    // Reference: the same voice playing normally, to know the full level.
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_patch_t patch = default_patch;
+    patch.waveform = 2u; // pulse: constant magnitude, easy to compare
+    synth_adsr_t state;
+    synth_adsr_init(&state, SYNTH_SAMPLE_RATE_HZ, patch.attack_ms,
+                    patch.decay_ms, patch.sustain_q15, patch.release_ms);
+    state.stage = SYNTH_ADSR_SUSTAIN;
+    state.level_q16_16 = state.sustain_level_q16_16;
+
+    synth_engine_resume_patch(&engine, 0u, 60u, 127u, 64u, &patch,
+                              SYNTH_ADSR_LEVEL_MAX_Q15, 0,
+                              SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES,
+                              &state);
+    assert(synth_engine_active_voice_count(&engine) == 1u);
+
+    uint32_t buffer[SYNTH_RESUME_FADE_FRAMES * 2u];
+    synth_engine_render(&engine, buffer, SYNTH_RESUME_FADE_FRAMES * 2u);
+
+    // No attack: the first frame is already at sustain level times the
+    // first fade step, and the magnitude rises through the fade.
+    int32_t first = left_of(buffer[0]);
+    int32_t mid = left_of(buffer[SYNTH_RESUME_FADE_FRAMES / 2u]);
+    int32_t late = 0;
+    for (unsigned i = SYNTH_RESUME_FADE_FRAMES;
+         i < SYNTH_RESUME_FADE_FRAMES * 3u / 2u; ++i) {
+        const int32_t a = left_of(buffer[i]);
+        late = (a < 0 ? -a : a) > late ? (a < 0 ? -a : a) : late;
+    }
+    first = first < 0 ? -first : first;
+    mid = mid < 0 ? -mid : mid;
+    assert(late > 500);
+    assert(first * 16 < late);
+    assert(mid > first * 8 && mid < late);
+    // Monotonic magnitude during the fade (pulse wave: constant peak).
+    int32_t previous = 0;
+    for (unsigned i = 0u; i < SYNTH_RESUME_FADE_FRAMES; ++i) {
+        int32_t value = left_of(buffer[i]);
+        value = value < 0 ? -value : value;
+        assert(value >= previous);
+        previous = value;
+    }
+    // After the fade the level is steady (edge samples are interpolated).
+    int32_t steady_peak = 0;
+    for (unsigned i = SYNTH_RESUME_FADE_FRAMES * 3u / 2u;
+         i < SYNTH_RESUME_FADE_FRAMES * 2u; ++i) {
+        const int32_t a = left_of(buffer[i]);
+        steady_peak = (a < 0 ? -a : a) > steady_peak ? (a < 0 ? -a : a)
+                                                     : steady_peak;
+    }
+    assert(steady_peak >= late - 1 && steady_peak <= late + 1);
+
+    // An idle state is refused; cut stops the voice at once.
+    synth_adsr_t idle = state;
+    idle.stage = SYNTH_ADSR_IDLE;
+    synth_engine_resume_patch(&engine, 1u, 60u, 127u, 64u, &patch,
+                              SYNTH_ADSR_LEVEL_MAX_Q15, 0, 2u, &idle);
+    assert(synth_engine_active_voice_count(&engine) == 1u);
+    synth_engine_voice_cut(&engine, 0u);
+    assert(synth_engine_active_voice_count(&engine) == 0u);
+    synth_engine_render(&engine, buffer, BLOCK_FRAMES);
+    assert(left_of(buffer[0]) == 0 && right_of(buffer[0]) == 0);
+
+    // A normal Note On afterwards does not inherit a fade.
+    synth_engine_note_on_patch(&engine, 0u, 60u, 127u, 64u, &patch,
+                               SYNTH_ADSR_LEVEL_MAX_Q15, 0, 2u);
+    assert(engine.voices[0].fade_remaining == 0u);
+}
+
 // Guards against unintended changes of the rendered sound. If a change to the
 // sound is intended, update the expected value (and say so in the commit).
 static void test_render_regression(void) {
@@ -326,6 +399,7 @@ int main(void) {
     test_psg_noise();
     test_out_of_range_voice_is_ignored();
     test_percussion();
+    test_resume_with_fade_in();
     test_render_regression();
     puts("synth_engine tests passed");
     return 0;

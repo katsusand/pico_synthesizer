@@ -37,6 +37,18 @@ void audio_i2s_voice_note_on_patch(uint8_t voice_index,
                                    uint16_t gain_q15,
                                    int16_t pitch_bend,
                                    uint8_t bend_range_semitones);
+// Resumes a stolen note: see synth_engine_resume_patch().
+void audio_i2s_voice_resume_patch(uint8_t voice_index,
+                                  uint8_t midi_note,
+                                  uint8_t velocity,
+                                  uint8_t pan,
+                                  const synth_patch_t *patch,
+                                  uint16_t gain_q15,
+                                  int16_t pitch_bend,
+                                  uint8_t bend_range_semitones,
+                                  const synth_adsr_t *envelope_state);
+// Stops a voice at once: see synth_engine_voice_cut().
+void audio_i2s_voice_cut(uint8_t voice_index);
 void audio_i2s_voice_set_gain(uint8_t voice_index, uint16_t gain_q15);
 void audio_i2s_voice_note_off(uint8_t voice_index);
 void audio_i2s_voice_set_pitch_bend(uint8_t voice_index,
@@ -47,6 +59,9 @@ void audio_i2s_percussion_trigger(percussion_sound_t sound,
                                   uint8_t velocity,
                                   uint8_t pan);
 void audio_i2s_percussion_all_off(void);
+// Sample frames rendered since start. Wraps at 2^32 (about 37 hours); take
+// differences with unsigned arithmetic.
+uint32_t audio_i2s_sample_frames(void);
 // Clears render_us_max (the status print does this every second).
 void audio_i2s_reset_render_max(void);
 audio_i2s_status_t audio_i2s_get_status(void);

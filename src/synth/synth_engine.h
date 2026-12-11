@@ -41,6 +41,7 @@ typedef struct {
     uint16_t lfsr_state;   // PSG noise (15-bit LFSR)
     uint8_t velocity;
     uint16_t gain_q15;     // channel volume x expression (MIDI)
+    uint8_t fade_remaining; // frames left of the resume fade-in (0 = none)
     bool note_off_pending;
     bool active;
 } synth_voice_t;
@@ -80,6 +81,25 @@ void synth_engine_note_on_patch(synth_engine_t *engine,
                                 uint16_t gain_q15,
                                 int16_t pitch_bend,
                                 uint8_t bend_range_semitones);
+
+// Starts a voice that was stolen and kept running silently: the envelope
+// continues from *envelope_state (stage, level and release step; never idle)
+// instead of attacking, and the output fades in over SYNTH_RESUME_FADE_FRAMES
+// frames to avoid a click. The oscillator phase starts from zero.
+void synth_engine_resume_patch(synth_engine_t *engine,
+                               uint8_t voice_index,
+                               uint8_t midi_note,
+                               uint8_t velocity,
+                               uint8_t pan,
+                               const synth_patch_t *patch,
+                               uint16_t gain_q15,
+                               int16_t pitch_bend,
+                               uint8_t bend_range_semitones,
+                               const synth_adsr_t *envelope_state);
+
+// Stops a voice at once, without a release (a sound effect takes the voice
+// next). Clicks if the voice is loud; use synth_engine_note_off() otherwise.
+void synth_engine_voice_cut(synth_engine_t *engine, uint8_t voice_index);
 
 // Changes the gain of a sounding voice (MIDI channel volume / expression).
 void synth_engine_set_voice_gain(synth_engine_t *engine,

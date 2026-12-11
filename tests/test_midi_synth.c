@@ -8,9 +8,13 @@
 #include "synth_patches.h"
 #include "synth_pitch.h"
 
+#define RELEASE_FRAMES SYNTH_SAMPLE_RATE_HZ // longer than any release
+
 typedef enum {
     CALL_NOTE_ON,
     CALL_NOTE_OFF,
+    CALL_RESUME,
+    CALL_CUT,
     CALL_SET_GAIN,
     CALL_PITCH_BEND,
     CALL_PERCUSSION,
@@ -28,16 +32,17 @@ typedef struct {
     int16_t bend;
     uint8_t range;
     percussion_sound_t sound;
+    synth_adsr_t envelope; // for CALL_RESUME
 } call_t;
 
 typedef struct {
-    call_t calls[64];
+    call_t calls[128];
     unsigned count;
 } recorder_t;
 
 static call_t *push(void *context, call_type_t type) {
     recorder_t *recorder = context;
-    assert(recorder->count < 64u);
+    assert(recorder->count < 128u);
     call_t *call = &recorder->calls[recorder->count++];
     memset(call, 0, sizeof(*call));
     call->type = type;
@@ -61,6 +66,27 @@ static void rec_note_on(void *context, uint8_t voice, uint8_t note,
 
 static void rec_note_off(void *context, uint8_t voice) {
     push(context, CALL_NOTE_OFF)->voice = voice;
+}
+
+static void rec_resume(void *context, uint8_t voice, uint8_t note,
+                       uint8_t velocity, uint8_t pan,
+                       const synth_patch_t *patch, uint16_t gain,
+                       int16_t bend, uint8_t range,
+                       const synth_adsr_t *envelope) {
+    call_t *call = push(context, CALL_RESUME);
+    call->voice = voice;
+    call->note = note;
+    call->velocity = velocity;
+    call->pan = pan;
+    call->patch = patch;
+    call->gain = gain;
+    call->bend = bend;
+    call->range = range;
+    call->envelope = *envelope;
+}
+
+static void rec_cut(void *context, uint8_t voice) {
+    push(context, CALL_CUT)->voice = voice;
 }
 
 static void rec_set_gain(void *context, uint8_t voice, uint16_t gain) {
@@ -98,6 +124,8 @@ static void setup(void) {
         .context = &recorder,
         .note_on = rec_note_on,
         .note_off = rec_note_off,
+        .resume = rec_resume,
+        .voice_cut = rec_cut,
         .set_gain = rec_set_gain,
         .set_pitch_bend = rec_pitch_bend,
         .percussion_trigger = rec_percussion,
@@ -235,6 +263,7 @@ static void test_all_notes_off_controllers(void) {
     send(0x90u, 60u, 100u);
     send(0x90u, 64u, 100u);
     send(0x91u, 67u, 100u);
+    midi_synth_advance(&synth, 320u); // 10 ms: the envelopes have started
 
     assert(send(0xb0u, 123u, 0u));
     assert(recorder.calls[3].type == CALL_NOTE_OFF &&
@@ -244,13 +273,20 @@ static void test_all_notes_off_controllers(void) {
     assert(recorder.count == 5u);
     assert(synth.status.active_note_count == 1u);
 
-    // Released channel voices are free again: the next note takes voice 0.
+    // CC 123 releases the notes but they keep their voices until the release but they keep their voices until the release
+    // has finished: the next note takes the free voice 3.
     send(0x90u, 72u, 100u);
+    assert(last()->type == CALL_NOTE_ON && last()->voice == 3u);
+    assert(synth.status.logical_note_count == 4u);
+    midi_synth_advance(&synth, SYNTH_SAMPLE_RATE_HZ); // 1 s: releases are over
+    assert(synth.status.logical_note_count == 2u);
+    send(0x90u, 73u, 100u);
     assert(last()->voice == 0u);
 
     midi_synth_all_notes_off(&synth);
     assert(last()->type == CALL_PERCUSSION_ALL_OFF);
     assert(synth.status.active_note_count == 0u);
+    assert(synth.status.logical_note_count == 0u);
 }
 
 static void test_program_change(void) {
@@ -328,6 +364,289 @@ static void test_sound_effect_channels_are_silent(void) {
     assert(synth.status.active_note_count == 0u);
 }
 
+
+static unsigned count_calls(call_type_t type) {
+    unsigned count = 0u;
+    for (unsigned i = 0u; i < recorder.count; ++i) {
+        count += recorder.calls[i].type == type;
+    }
+    return count;
+}
+
+// Lets the envelopes of the notes so far leave level 0 (10 ms). A Note Off at
+// level 0 ends a note at once, as it does in the engine.
+static void settle(void) {
+    midi_synth_advance(&synth, 320u);
+}
+
+// Holds notes 40..40+count-1 on channel 1 (voice i for note 40+i).
+static void hold_notes(uint8_t count) {
+    for (uint8_t i = 0u; i < count; ++i) {
+        send(0x90u, (uint8_t)(40u + i), 100u);
+    }
+    settle();
+}
+
+static void test_ninth_note_steals_and_victim_resumes(void) {
+    setup();
+    hold_notes(8u);
+    send(0x90u, 48u, 100u);
+    // The 9th took voice 0 from the oldest note, which runs on silently.
+    assert(last()->type == CALL_NOTE_ON && last()->voice == 0u &&
+           last()->note == 48u);
+    assert(synth.status.active_note_count == 9u);
+    assert(synth.status.logical_note_count == 9u);
+    assert(synth.status.stolen_note_count == 1u);
+    assert(count_calls(CALL_CUT) == 0u);
+
+    // The victim's shadow envelope moves on while it is silent: after 100 ms
+    // (20 ms attack, 180 ms decay) it is in the decay.
+    midi_synth_advance(&synth, SYNTH_SAMPLE_RATE_HZ / 10u);
+    assert(count_calls(CALL_RESUME) == 0u);
+
+    // Note Off of the 9th, then its release ends: the victim comes back.
+    send(0x80u, 48u, 0u);
+    assert(last()->type == CALL_NOTE_OFF && last()->voice == 0u);
+    midi_synth_advance(&synth, RELEASE_FRAMES);
+    assert(last()->type == CALL_RESUME);
+    assert(last()->voice == 0u && last()->note == 40u);
+    assert(last()->velocity == 100u && last()->pan == 64u);
+    assert(last()->patch == synth_patch_get(0u));
+    // Resumed from where its envelope is (in the decay), not from an attack.
+    assert(last()->envelope.stage == SYNTH_ADSR_DECAY ||
+           last()->envelope.stage == SYNTH_ADSR_SUSTAIN);
+    assert(synth_adsr_level_q15(&last()->envelope) >= SYNTH_ADSR_SUSTAIN_Q15);
+    assert(synth_adsr_level_q15(&last()->envelope) <
+           SYNTH_ADSR_LEVEL_MAX_Q15);
+    assert(synth.status.stolen_note_count == 0u);
+    assert(synth.status.logical_note_count == 8u);
+}
+
+static void test_resume_uses_current_channel_values(void) {
+    setup();
+    hold_notes(9u);
+    send(0xe0u, 0x7fu, 0x7fu); // bend while the victim is silent
+    send(0xb0u, 7u, 64u);
+    const uint16_t gain = last()->gain;
+    send(0x80u, 48u, 0u);
+    midi_synth_advance(&synth, RELEASE_FRAMES);
+    assert(last()->type == CALL_RESUME);
+    assert(last()->bend == 8191 && last()->gain == gain);
+}
+
+static void test_released_victim_is_not_resumed(void) {
+    setup();
+    hold_notes(8u);
+    send(0x80u, 40u, 0u);   // oldest note released: lowest priority
+    send(0x90u, 90u, 100u); // takes the released note's voice
+    assert(last()->voice == 0u);
+    assert(synth.status.stolen_note_count == 1u);
+
+    // Its release ends while silent. Then the new note ends too.
+    midi_synth_advance(&synth, RELEASE_FRAMES);
+    assert(synth.status.logical_note_count == 8u);
+    assert(synth.status.stolen_note_count == 0u);
+    send(0x80u, 90u, 0u);
+    midi_synth_advance(&synth, RELEASE_FRAMES);
+    assert(count_calls(CALL_RESUME) == 0u);
+    assert(synth.status.logical_note_count == 7u);
+}
+
+static void test_released_but_audible_victim_is_resumed(void) {
+    setup();
+    hold_notes(8u);
+    send(0x81u, 41u, 0u);
+    send(0x80u, 41u, 0u);   // note 41 (voice 1) is released first
+    midi_synth_advance(&synth, 160u);
+    send(0x80u, 40u, 0u);   // then note 40 (voice 0), 5 ms later
+    send(0x90u, 90u, 100u); // takes voice 0; note 40 keeps releasing
+    assert(last()->voice == 0u && synth.status.stolen_note_count == 1u);
+
+    // Note 41 ends first and frees voice 1; note 40 still has a little left.
+    midi_synth_advance(&synth, 9480u);
+    assert(last()->type == CALL_RESUME);
+    assert(last()->voice == 1u && last()->note == 40u);
+    assert(last()->envelope.stage == SYNTH_ADSR_RELEASE);
+    assert(synth_adsr_level_q15(&last()->envelope) > 0u);
+}
+
+static void test_note_off_matches_logical_note(void) {
+    setup();
+    hold_notes(8u);
+    send(0x90u, 48u, 100u); // note 40 is silent, note 48 is on voice 0
+    const unsigned count = recorder.count;
+    // Note Off of the silent note touches no voice but frees nothing either.
+    send(0x80u, 40u, 0u);
+    assert(recorder.count == count);
+    assert(synth.status.active_note_count == 8u);
+    assert(synth.status.logical_note_count == 9u);
+
+    // The same note number on another channel is another logical note.
+    send(0x91u, 41u, 100u);
+    send(0x81u, 41u, 0u); // channel 2's note 41 only
+    assert(last()->type == CALL_NOTE_OFF && last()->voice == 1u);
+    assert(synth.status.active_note_count == 8u);
+}
+
+static void test_logical_note_table_overflow(void) {
+    setup();
+    for (uint8_t i = 0u; i < MIDI_SYNTH_LOGICAL_NOTE_COUNT; ++i) {
+        send(0x90u, (uint8_t)(30u + i), 100u);
+    }
+    settle();
+    assert(synth.status.logical_note_count == MIDI_SYNTH_LOGICAL_NOTE_COUNT);
+    assert(synth.status.stolen_note_count ==
+           MIDI_SYNTH_LOGICAL_NOTE_COUNT - SYNTH_VOICE_COUNT);
+
+    // Full: the oldest released note is dropped (and cut), not a held one.
+    send(0x80u, 50u, 0u);
+    assert(synth.status.active_note_count ==
+           MIDI_SYNTH_LOGICAL_NOTE_COUNT - 1u);
+    send(0x90u, 100u, 100u);
+    assert(count_calls(CALL_CUT) == 1u);
+    assert(synth.status.logical_note_count == MIDI_SYNTH_LOGICAL_NOTE_COUNT);
+    assert(synth.status.active_note_count == MIDI_SYNTH_LOGICAL_NOTE_COUNT);
+
+    // With every note held, the oldest one (note 30, silent) is dropped.
+    send(0x90u, 101u, 100u);
+    assert(synth.status.logical_note_count == MIDI_SYNTH_LOGICAL_NOTE_COUNT);
+    send(0x80u, 30u, 0u);
+    assert(synth.status.active_note_count == MIDI_SYNTH_LOGICAL_NOTE_COUNT);
+}
+
+static void test_yieldable_cc80_and_reset(void) {
+    setup();
+    assert(!synth.channel_yieldable[0]);
+    send(0xb0u, 80u, 64u);
+    assert(synth.channel_yieldable[0]);
+    send(0xb0u, 80u, 63u);
+    assert(!synth.channel_yieldable[0]);
+
+    send(0xb2u, 80u, 127u);
+    assert(synth.channel_yieldable[2]);
+    // CC 121 does not clear it; command 71 (midi_synth_reset) does.
+    send(0xb2u, 121u, 0u);
+    assert(synth.channel_yieldable[2]);
+    midi_synth_reset(&synth);
+    assert(!synth.channel_yieldable[2]);
+}
+
+static void test_reserve_voice(void) {
+    setup();
+    // Free voices first.
+    hold_notes(6u);
+    assert(midi_synth_reserve_voice(&synth) == 6);
+    assert(midi_synth_reserve_voice(&synth) == 7);
+    assert(count_calls(CALL_CUT) == 0u);
+
+    // Voices 0..5 are notes of channel 1, which does not yield.
+    assert(midi_synth_reserve_voice(&synth) == -1);
+
+    // BGM never takes a reserved voice: the 7th note takes the voice of the
+    // oldest note (0) instead.
+    send(0x90u, 90u, 100u);
+    assert(last()->type == CALL_NOTE_ON && last()->voice == 0u);
+    assert(synth.status.stolen_note_count == 1u);
+
+    // Note Off never reaches a reserved voice (the silent note has no voice).
+    const unsigned count = recorder.count;
+    send(0x80u, 40u, 0u);
+    assert(recorder.count == count);
+    midi_synth_all_notes_off(&synth);
+    for (unsigned i = count; i < recorder.count; ++i) {
+        if (recorder.calls[i].type == CALL_NOTE_OFF) {
+            assert(recorder.calls[i].voice < 6u);
+        }
+    }
+
+    // Both voices stayed reserved through all_notes_off().
+    assert(synth.voices[6].owner == MIDI_VOICE_RESERVED);
+    assert(synth.voices[7].owner == MIDI_VOICE_RESERVED);
+
+    // release_voice makes it free again; releasing twice does nothing.
+    midi_synth_release_voice(&synth, 6u);
+    assert(synth.voices[6].owner == MIDI_VOICE_FREE);
+    midi_synth_release_voice(&synth, 6u);
+    midi_synth_release_voice(&synth, 200u);
+    assert(synth.voices[7].owner == MIDI_VOICE_RESERVED);
+    assert(midi_synth_reserve_voice(&synth) == 0); // lowest free voice
+}
+
+static void test_reserve_takes_yieldable_notes_only(void) {
+    setup();
+    send(0xb1u, 80u, 100u); // channel 2 yields
+    send(0x90u, 60u, 100u); // voice 0, channel 1
+    send(0x91u, 62u, 100u); // voice 1, channel 2, older
+    send(0x91u, 64u, 100u); // voice 2, channel 2, newer
+    hold_notes(5u);         // voices 3..7 (channel 1)
+    settle();
+    send(0x81u, 62u, 0u);   // released: lowest priority
+
+    assert(midi_synth_reserve_voice(&synth) == 1);
+    assert(last()->type == CALL_CUT && last()->voice == 1u);
+    assert(synth.status.stolen_note_count == 1u);
+
+    // Next: the other yieldable note (voice 2); then no more.
+    assert(midi_synth_reserve_voice(&synth) == 2);
+    assert(midi_synth_reserve_voice(&synth) == -1);
+    assert(synth.status.stolen_note_count == 2u);
+
+    // A voice back: the best silent note that is still audible comes back.
+    // Note 64 (held) outranks note 62 (released).
+    midi_synth_release_voice(&synth, 2u);
+    assert(last()->type == CALL_RESUME && last()->voice == 2u &&
+           last()->note == 64u);
+    assert(synth.status.stolen_note_count == 1u);
+    midi_synth_release_voice(&synth, 1u);
+    assert(last()->type == CALL_RESUME && last()->voice == 1u &&
+           last()->note == 62u);
+    assert(synth.status.stolen_note_count == 0u);
+}
+
+static void test_reserve_takes_lowest_priority_yieldable(void) {
+    setup();
+    send(0xb0u, 80u, 127u);
+    hold_notes(8u);
+    // The released one goes first, then the oldest held one.
+    send(0x80u, 43u, 0u);
+    assert(midi_synth_reserve_voice(&synth) == 3);
+    assert(midi_synth_reserve_voice(&synth) == 0);
+    assert(midi_synth_reserve_voice(&synth) == 1);
+}
+
+static void test_cc120_removes_and_cc123_releases_logical_notes(void) {
+    setup();
+    hold_notes(10u); // two silent
+    send(0xb0u, 123u, 0u);
+    assert(synth.status.active_note_count == 0u);
+    assert(synth.status.logical_note_count == 10u);
+    send(0xb0u, 120u, 0u);
+    assert(synth.status.logical_note_count == 0u);
+    assert(count_calls(CALL_RESUME) == 0u);
+
+    // CC 120 on one channel lets another channel's silent note back in.
+    setup();
+    for (uint8_t i = 0u; i < 8u; ++i) {
+        send(0x91u, (uint8_t)(40u + i), 100u);
+    }
+    send(0x90u, 60u, 100u); // channel 1 steals channel 2's oldest voice
+    assert(synth.status.stolen_note_count == 1u);
+    send(0xb0u, 120u, 0u);
+    assert(last()->type == CALL_RESUME && last()->note == 40u);
+    assert(synth.status.stolen_note_count == 0u);
+    assert(synth.status.logical_note_count == 8u);
+}
+
+static void test_retrigger_of_silent_note(void) {
+    setup();
+    hold_notes(9u);
+    // Note 40 is silent; striking it again keeps its entry.
+    send(0x90u, 40u, 100u);
+    assert(synth.status.logical_note_count == 9u);
+    assert(last()->type == CALL_NOTE_ON && last()->note == 40u);
+    assert(synth.status.stolen_note_count == 1u);
+}
+
 int main(void) {
     test_note_on_off_allocates_voices();
     test_same_held_note_reuses_its_voice();
@@ -339,6 +658,18 @@ int main(void) {
     test_volume_and_expression();
     test_ignored_messages();
     test_sound_effect_channels_are_silent();
+    test_ninth_note_steals_and_victim_resumes();
+    test_resume_uses_current_channel_values();
+    test_released_victim_is_not_resumed();
+    test_released_but_audible_victim_is_resumed();
+    test_note_off_matches_logical_note();
+    test_logical_note_table_overflow();
+    test_yieldable_cc80_and_reset();
+    test_reserve_voice();
+    test_reserve_takes_yieldable_notes_only();
+    test_reserve_takes_lowest_priority_yieldable();
+    test_cc120_removes_and_cc123_releases_logical_notes();
+    test_retrigger_of_silent_note();
     puts("midi_synth tests passed");
     return 0;
 }

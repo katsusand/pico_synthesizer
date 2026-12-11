@@ -35,6 +35,10 @@ void synth_adsr_init(synth_adsr_t *envelope,
 void synth_adsr_gate_on(synth_adsr_t *envelope);
 void synth_adsr_gate_off(synth_adsr_t *envelope);
 uint32_t synth_adsr_process(synth_adsr_t *envelope);
+// Same result as calling synth_adsr_process() `frames` times, in a few steps
+// (a division per stage, no per-sample loop). Used to keep the shadow
+// envelope of a silent note in step with the sample clock.
+void synth_adsr_advance(synth_adsr_t *envelope, uint32_t frames);
 uint32_t synth_adsr_level_q15(const synth_adsr_t *envelope);
 
 #endif

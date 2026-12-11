@@ -198,7 +198,8 @@ int main(void) {
             audio_i2s_reset_render_max();
             printf("status: packets=%" PRIu32 " packet_err=%" PRIu32
                    " uart_err=%" PRIu32 " rx_overflow=%" PRIu32
-                   " voices=%u percussion=%u underrun=%" PRIu32
+                   " voices=%u percussion=%u notes=%u logical=%u stolen=%u"
+                   " underrun=%" PRIu32
                    " clipped=%" PRIu32 " render_us max=%" PRIu32
                    " avg=%" PRIu32 " budget=%" PRIu32 "\n",
                    midi_status.packets,
@@ -207,6 +208,9 @@ int main(void) {
                    midi_status.rx_overflows,
                    status.active_voice_count,
                    status.active_percussion_count,
+                   midi_status.active_note_count,
+                   midi_status.logical_note_count,
+                   midi_status.stolen_note_count,
                    status.underrun_count,
                    status.clipped_frame_count,
                    status.render_us_max,
