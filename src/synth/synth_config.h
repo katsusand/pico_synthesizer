@@ -11,6 +11,11 @@
 #define SYNTH_PHASE_FRACTION_BITS  (32u - SYNTH_WAVETABLE_BITS)
 #define SYNTH_VOICE_COUNT            8u
 #define SYNTH_PERCUSSION_VOICE_COUNT 8u
+// PCM voices 0..6 play the ch 10 drums (the oldest is stolen); the last one is
+// dedicated to sound effects, which never take a drum voice (and drums never
+// take it).
+#define SYNTH_DRUM_VOICE_COUNT       7u
+#define SYNTH_PCM_SE_VOICE           7u
 #define SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES 2u
 // Fixed 8-voice headroom. With the renderer's 12-bit-to-16-bit output scale
 // and equal-power pan, this keeps even full-level hard-panned unison voices

@@ -20,6 +20,8 @@ typedef enum {
     CALL_PITCH_BEND,
     CALL_PERCUSSION,
     CALL_PERCUSSION_ALL_OFF,
+    CALL_PCM_START,
+    CALL_PCM_STOP,
 } call_type_t;
 
 typedef struct {
@@ -32,7 +34,7 @@ typedef struct {
     uint16_t gain;
     int16_t bend;
     uint8_t range;
-    percussion_sound_t sound;
+    uint8_t pcm_id;
     synth_adsr_t envelope; // for CALL_RESUME
     synth_se_layer_t layer; // for CALL_SE_START
     int16_t pitch_offset;   // for CALL_SE_START
@@ -42,6 +44,7 @@ typedef struct {
     call_t calls[128];
     unsigned count;
     bool voice_playing[SYNTH_VOICE_COUNT]; // what voice_active() answers
+    bool pcm_playing;                      // what pcm_se_active() answers
 } recorder_t;
 
 static call_t *push(void *context, call_type_t type) {
@@ -126,16 +129,34 @@ static void rec_pitch_bend(void *context, uint8_t voice, int16_t bend,
     call->range = range;
 }
 
-static void rec_percussion(void *context, percussion_sound_t sound,
+static void rec_percussion(void *context, uint8_t pcm_id,
                            uint8_t velocity, uint8_t pan) {
     call_t *call = push(context, CALL_PERCUSSION);
-    call->sound = sound;
+    call->pcm_id = pcm_id;
     call->velocity = velocity;
     call->pan = pan;
 }
 
 static void rec_percussion_all_off(void *context) {
     push(context, CALL_PERCUSSION_ALL_OFF);
+}
+
+static void rec_pcm_se_start(void *context, uint8_t pcm_id, uint16_t gain,
+                             uint8_t pan) {
+    call_t *call = push(context, CALL_PCM_START);
+    call->pcm_id = pcm_id;
+    call->gain = gain;
+    call->pan = pan;
+    ((recorder_t *)context)->pcm_playing = true;
+}
+
+static void rec_pcm_se_stop(void *context) {
+    push(context, CALL_PCM_STOP);
+    ((recorder_t *)context)->pcm_playing = false;
+}
+
+static bool rec_pcm_se_active(void *context) {
+    return ((recorder_t *)context)->pcm_playing;
 }
 
 static recorder_t recorder;
@@ -155,6 +176,9 @@ static void setup(void) {
         .set_pitch_bend = rec_pitch_bend,
         .percussion_trigger = rec_percussion,
         .percussion_all_off = rec_percussion_all_off,
+        .pcm_se_start = rec_pcm_se_start,
+        .pcm_se_stop = rec_pcm_se_stop,
+        .pcm_se_active = rec_pcm_se_active,
     };
     midi_synth_init(&synth, &output);
 }
@@ -268,7 +292,7 @@ static void test_drums_on_channel_10(void) {
     setup();
     assert(send(0x99u, 36u, 120u));
     assert(last()->type == CALL_PERCUSSION);
-    assert(last()->sound == PERCUSSION_BASS_DRUM);
+    assert(last()->pcm_id == PCM_BASS_DRUM);
     assert(last()->velocity == 120u && last()->pan == 64u);
 
     // Unmapped drum notes and drum Note Offs produce no output.
@@ -977,14 +1001,180 @@ static void test_se_pitched_channel_15(void) {
     assert(count_calls(CALL_NOTE_ON) == 0u);
 }
 
-static void test_se_pcm_only_is_parsed_but_silent(void) {
+// A definition with a PCM part (and, if layers != 0, layer 1 as well).
+static synth_se_def_t with_pcm(uint8_t priority, uint8_t pcm_id,
+                               bool layer) {
+    synth_se_def_t def = layer ? one_layer(priority, 1u)
+                               : (synth_se_def_t){.priority = priority,
+                                                  .volume = 255u};
+    def.flags |= SYNTH_SE_FLAG_PCM;
+    def.pcm_id = pcm_id;
+    def.pcm_volume = 255u;
+    return def;
+}
+
+static unsigned used_instances(void) {
+    unsigned count = 0u;
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
+        count += synth.se[i].used ? 1u : 0u;
+    }
+    return count;
+}
+
+static void test_se_pcm_only_plays_and_finishes_with_the_sample(void) {
     setup();
-    synth_se_def_t def = {.flags = SYNTH_SE_FLAG_PCM, .priority = 1u,
-                          .pcm_id = 3u, .pcm_volume = 200u};
+    const synth_se_def_t def = with_pcm(1u, PCM_EXPLOSION, false);
+    define_se(10u, &def);
+    // header volume x pcm_volume x velocity x ch 16 volume (default unity)
+    send(0x9fu, 10u, 127u);
+    assert(last()->type == CALL_PCM_START && last()->pcm_id == PCM_EXPLOSION);
+    assert(last()->pan == 64u && last()->gain == 32767u);
+    assert(count_calls(CALL_SE_START) == 0u);
+    assert(reserved_voices() == 0u); // no melodic voice taken
+    assert(synth.status.se_played == 1u && synth.status.se_dropped == 0u);
+    assert(synth.status.active_se_count == 1u);
+
+    midi_synth_advance(&synth, 1000u);
+    assert(synth.status.active_se_count == 1u); // the sample is still going
+    recorder.pcm_playing = false;               // it ends
+    midi_synth_advance(&synth, 64u);
+    assert(synth.status.active_se_count == 0u && used_instances() == 0u);
+    assert(count_calls(CALL_PCM_STOP) == 0u);
+}
+
+static void test_se_pcm_gain_uses_all_volumes(void) {
+    setup();
+    synth_se_def_t def = with_pcm(1u, PCM_HIT, false);
+    def.volume = 128u;
+    def.pcm_volume = 64u;
+    define_se(10u, &def);
+    send(0xbfu, 7u, 100u);
+    send(0x9fu, 10u, 100u);
+    uint32_t gain = (uint32_t)(((uint32_t)100u * 127u * 32767u + 8064u) / 16129u);
+    gain = (gain * 100u + 63u) / 127u;
+    gain = (gain * 128u + 127u) / 255u;
+    gain = (gain * 64u + 127u) / 255u;
+    assert(last()->type == CALL_PCM_START && last()->gain == gain);
+
+    // ch 15: the note shifts the layers only, never the PCM (no pitch param).
+    send(0xceu, 10u, 0u);
+    send(0x9eu, 72u, 127u);
+    assert(last()->type == CALL_PCM_START && last()->pcm_id == PCM_HIT);
+}
+
+static void test_se_layers_and_pcm_play_together(void) {
+    setup();
+    const synth_se_def_t def = with_pcm(1u, PCM_COIN, true);
     define_se(10u, &def);
     send(0x9fu, 10u, 127u);
-    assert(recorder.count == 0u);
-    assert(synth.status.se_dropped == 0u && synth.status.se_played == 0u);
+    assert(count_calls(CALL_SE_START) == 1u && count_calls(CALL_PCM_START) == 1u);
+    assert(synth.status.active_se_count == 1u && reserved_voices() == 1u);
+
+    // The layer ends first: the instance lives on for the PCM.
+    recorder.voice_playing[find_call(CALL_SE_START, 0u)->voice] = false;
+    midi_synth_advance(&synth, 64u);
+    assert(reserved_voices() == 0u && synth.status.active_se_count == 1u);
+    recorder.pcm_playing = false;
+    midi_synth_advance(&synth, 64u);
+    assert(synth.status.active_se_count == 0u);
+}
+
+static void test_se_pcm_priority(void) {
+    setup();
+    const synth_se_def_t strong = with_pcm(5u, PCM_EXPLOSION, false);
+    const synth_se_def_t weak = with_pcm(2u, PCM_HIT, false);
+    const synth_se_def_t equal = with_pcm(5u, PCM_COIN, false);
+    const synth_se_def_t strong_layer = with_pcm(5u, PCM_ZAP, true);
+    define_se(10u, &strong);
+    define_se(11u, &weak);
+    define_se(12u, &equal);
+    define_se(13u, &strong_layer);
+
+    send(0x9fu, 10u, 127u);
+    assert(synth.status.se_pcm_skipped == 0u);
+    // A weaker effect cannot take the PCM voice: nothing plays, it is counted.
+    send(0x9fu, 11u, 127u);
+    assert(count_calls(CALL_PCM_START) == 1u);
+    assert(synth.status.se_pcm_skipped == 1u && synth.status.se_played == 1u);
+    assert(used_instances() == 1u);
+    // An equal priority wins: the old sample is cut, the new one starts.
+    send(0x9fu, 12u, 127u);
+    assert(count_calls(CALL_PCM_START) == 2u && count_calls(CALL_PCM_STOP) == 1u);
+    assert(last()->pcm_id == PCM_COIN);
+    assert(used_instances() == 1u && synth.status.se_played == 2u);
+    // Only the PCM part is skipped for a weaker effect that also has a layer.
+    send(0x9fu, 11u, 127u); // weak PCM-only again: skipped
+    assert(synth.status.se_pcm_skipped == 2u);
+    const synth_se_def_t weak_layer = with_pcm(2u, PCM_HIT, true);
+    define_se(14u, &weak_layer);
+    send(0x9fu, 14u, 127u);
+    assert(count_calls(CALL_SE_START) == 1u && count_calls(CALL_PCM_START) == 2u);
+    assert(synth.status.se_pcm_skipped == 3u && synth.status.se_played == 3u);
+    // A stronger one takes the PCM from the PCM-only owner: that instance
+    // ends; the weak layer's instance keeps its voice.
+    send(0x9fu, 13u, 127u);
+    assert(last()->type == CALL_PCM_START && last()->pcm_id == PCM_ZAP);
+    assert(synth.status.active_se_count == 2u);
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
+        assert(!synth.se[i].used || synth.se[i].slot != 12u);
+    }
+}
+
+static void test_se_pcm_same_slot_restarts(void) {
+    setup();
+    const synth_se_def_t def = with_pcm(1u, PCM_HIT, true);
+    define_se(10u, &def);
+    send(0x9fu, 10u, 127u);
+    send(0x9fu, 10u, 127u);
+    assert(count_calls(CALL_PCM_START) == 2u && count_calls(CALL_PCM_STOP) == 1u);
+    assert(synth.status.active_se_count == 1u && reserved_voices() == 1u);
+    assert(synth.status.se_pcm_skipped == 0u);
+}
+
+static void test_se_pcm_busy_keeps_pcm_only_from_taking_voices(void) {
+    // A PCM-only instance and two layered ones fit together.
+    setup();
+    const synth_se_def_t pcm = with_pcm(1u, PCM_HIT, false);
+    const synth_se_def_t two = two_layers(1u, 0u);
+    define_se(10u, &pcm);
+    define_se(11u, &two);
+    send(0x9fu, 10u, 127u);
+    send(0x9fu, 11u, 127u);
+    assert(reserved_voices() == 2u && used_instances() == 2u);
+    assert(recorder.pcm_playing);
+    assert(synth.status.se_dropped == 0u);
+}
+
+static void test_se_stop_all_stops_the_pcm(void) {
+    setup();
+    const synth_se_def_t def = with_pcm(1u, PCM_HIT, true);
+    define_se(10u, &def);
+    send(0x9fu, 10u, 127u);
+    assert(recorder.pcm_playing);
+    midi_synth_se_stop_all(&synth);
+    assert(!recorder.pcm_playing && count_calls(CALL_PCM_STOP) == 1u);
+    assert(synth.status.active_se_count == 0u && reserved_voices() == 0u);
+
+    // Drums never stop it: CC 123 / 120 on ch 10 and all-notes-off leave it.
+    send(0x9fu, 10u, 127u);
+    send(0xb9u, 123u, 0u);
+    midi_synth_all_notes_off(&synth);
+    assert(recorder.pcm_playing);
+}
+
+static void test_se_unknown_pcm_id_is_skipped(void) {
+    setup();
+    synth_se_def_t def = with_pcm(1u, 200u, false);
+    define_se(10u, &def);
+    send(0x9fu, 10u, 127u);
+    assert(recorder.count == 0u && synth.status.se_pcm_skipped == 1u);
+    assert(synth.status.se_played == 0u && synth.status.se_dropped == 0u);
+
+    def = with_pcm(1u, 200u, true); // the layer still plays
+    define_se(11u, &def);
+    send(0x9fu, 11u, 127u);
+    assert(count_calls(CALL_SE_START) == 1u && count_calls(CALL_PCM_START) == 0u);
+    assert(synth.status.se_pcm_skipped == 2u && synth.status.se_played == 1u);
 }
 
 static void test_se_reset_stops_effects_and_keeps_definitions(void) {
@@ -1055,7 +1245,14 @@ int main(void) {
     test_se_priority_preemption();
     test_se_same_slot_restarts_on_its_voices();
     test_se_pitched_channel_15();
-    test_se_pcm_only_is_parsed_but_silent();
+    test_se_pcm_only_plays_and_finishes_with_the_sample();
+    test_se_pcm_gain_uses_all_volumes();
+    test_se_layers_and_pcm_play_together();
+    test_se_pcm_priority();
+    test_se_pcm_same_slot_restarts();
+    test_se_pcm_busy_keeps_pcm_only_from_taking_voices();
+    test_se_stop_all_stops_the_pcm();
+    test_se_unknown_pcm_id_is_skipped();
     test_se_reset_stops_effects_and_keeps_definitions();
     test_se_stop_hands_stolen_note_back();
     puts("midi_synth tests passed");

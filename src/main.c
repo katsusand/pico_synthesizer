@@ -183,6 +183,8 @@ int main(void) {
            (unsigned int)CYD_PACKET_ADDR_SYNTH,
            MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES);
     printf("drums: MIDI channel 10; notes 36,37,38,42,45,46,47,50\n");
+    printf("pcm: %u samples, %" PRIu32 " of %u bytes\n", pcm_sample_count(),
+           pcm_total_bytes(), PCM_MAX_TOTAL_BYTES);
     printf("console: PKT <hex bytes...> | SE <slot> [velocity] | RESET\n");
     printf("console response: OK or ERR <reason>\n");
 
@@ -202,6 +204,7 @@ int main(void) {
                    " uart_err=%" PRIu32 " rx_overflow=%" PRIu32
                    " voices=%u percussion=%u notes=%u logical=%u stolen=%u"
                    " se=%u se_played=%" PRIu32 " se_dropped=%" PRIu32
+                   " se_pcm_skipped=%" PRIu32
                    " underrun=%" PRIu32
                    " clipped=%" PRIu32 " render_us max=%" PRIu32
                    " avg=%" PRIu32 " budget=%" PRIu32 "\n",
@@ -217,6 +220,7 @@ int main(void) {
                    midi_status.active_se_count,
                    midi_status.se_played,
                    midi_status.se_dropped,
+                   midi_status.se_pcm_skipped,
                    status.underrun_count,
                    status.clipped_frame_count,
                    status.render_us_max,

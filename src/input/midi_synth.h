@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 #include "midi_parser.h"
-#include "percussion_samples.h"
+#include "pcm_samples.h"
 #include "synth_config.h"
 #include "synth_engine.h"
 #include "synth_se.h"
@@ -35,6 +35,10 @@
 // Sound effects may hold at most this many melodic voices in total, and so
 // there are at most this many sound effect instances.
 #define MIDI_SYNTH_SE_MAX_VOICES 2u
+// Sound effect instances: the ones holding melodic voices, plus one that
+// holds only the PCM voice (a definition with a PCM and no layers, or one
+// whose layers have ended while its PCM goes on).
+#define MIDI_SYNTH_SE_MAX_INSTANCES (MIDI_SYNTH_SE_MAX_VOICES + 1u)
 
 typedef struct {
     uint32_t received_bytes;
@@ -53,6 +57,8 @@ typedef struct {
     uint8_t stolen_note_count;   // logical notes without a voice (silent)
     uint32_t se_played;          // sound effects started
     uint32_t se_dropped;         // sound effects that got no voice
+    uint32_t se_pcm_skipped;     // PCM parts not played (busy voice of
+                                 // higher priority, or unknown pcm_id)
     uint8_t active_se_count;     // sound effects playing now
 } midi_status_t;
 
@@ -97,11 +103,20 @@ typedef struct {
     // True while the voice sounds. A sound effect voice becomes inactive when
     // its envelope ends.
     bool (*voice_active)(void *context, uint8_t voice_index);
+    // Plays PCM sample pcm_id on a drum voice (ch 10).
     void (*percussion_trigger)(void *context,
-                               percussion_sound_t sound,
+                               uint8_t pcm_id,
                                uint8_t velocity,
                                uint8_t pan);
+    // Stops the drum voices (not the sound effect PCM voice).
     void (*percussion_all_off)(void *context);
+    // The sound effect PCM voice (see synth_engine_pcm_se_start()).
+    void (*pcm_se_start)(void *context,
+                         uint8_t pcm_id,
+                         uint16_t gain_q15,
+                         uint8_t pan);
+    void (*pcm_se_stop)(void *context);
+    bool (*pcm_se_active)(void *context);
 } midi_synth_output_t;
 
 // A BGM note from Note On until its shadow envelope is idle. The shadow is the
@@ -141,9 +156,11 @@ typedef struct {
     synth_se_layer_t layer;
 } midi_synth_se_layer_t;
 
-// A playing sound effect: one or two layers, each on its own voice.
+// A playing sound effect: up to two layers, each on its own voice, and
+// optionally the PCM voice. The instance ends when all of them are done.
 typedef struct {
     bool used;
+    bool pcm;              // holds the (single) sound effect PCM voice
     uint8_t slot;
     uint8_t priority;
     uint32_t age;
@@ -163,7 +180,7 @@ typedef struct {
     uint8_t channel_expression[MIDI_CHANNEL_COUNT]; // CC 11
     uint32_t voice_age;
     synth_se_bank_t se_bank;  // definitions (kept by midi_synth_reset)
-    midi_synth_se_t se[MIDI_SYNTH_SE_MAX_VOICES];
+    midi_synth_se_t se[MIDI_SYNTH_SE_MAX_INSTANCES];
     uint32_t se_age;
     midi_status_t status;
 } midi_synth_t;

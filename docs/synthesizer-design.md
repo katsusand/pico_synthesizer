@@ -161,7 +161,7 @@ Release途中の再発音は現在レベルからAttackへ移行し、不連続�
 | --- | --- | --- |
 | `src/main.c` | 起動、USB CDCのコンソール（`PKT`、`SE`、`RESET`）、状態表示 | 使う |
 | `src/platform/` | `audio_i2s`（PIO I2S、DMAダブルバッファ、DMA割り込みからのレンダリングとその時間の測定、割り込み禁止区間での`synth_engine`呼び出し）、`midi_uart`（UART受信の割り込みとリングバッファ、CYDパケットの処理、`midi_synth`の出力を`audio_i2s`へつなぐ）、`i2s_tx.pio`、`board_config.h`（ピン、UART、DMAバッファ） | 使う |
-| `src/synth/` | `synth_engine`（ボイス、パーカッションボイス、ミキサー、レンダリング）、`synth_patches`（音色表）、`synth_adsr`、`synth_pitch`、`waveforms`、`percussion_samples`、`ima_adpcm`、`synth_config.h`（音の設定） | 使わない |
+| `src/synth/` | `synth_engine`（ボイス、パーカッションボイス、ミキサー、レンダリング）、`synth_patches`（音色表）、`synth_adsr`、`synth_pitch`、`waveforms`、`pcm_samples`（PCMのサンプルの表）、`ima_adpcm`、`synth_config.h`（音の設定） | 使わない |
 | `src/input/` | `midi_synth`（MIDIチャンネルメッセージの処理、ボイス確保とスティール、チャンネル別ピッチベンド、チャンネル10のドラム）、`midi_parser`、`cyd_packet` | 使わない |
 
 ゲーム用の設計（入力、チャンネル、効果音、ボイスの割り当て）は[game-sound.md](game-sound.md)にある。

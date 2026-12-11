@@ -263,27 +263,101 @@ static void test_percussion(void) {
     synth_engine_t engine;
     synth_engine_init(&engine);
 
-    synth_engine_percussion_trigger(&engine, PERCUSSION_SNARE, 0u, 64u);
-    synth_engine_percussion_trigger(&engine, PERCUSSION_SOUND_COUNT, 100u, 64u);
+    synth_engine_percussion_trigger(&engine, PCM_SNARE, 0u, 64u);
+    synth_engine_percussion_trigger(&engine, (uint8_t)pcm_sample_count(), 100u,
+                                    64u);
     assert(synth_engine_active_percussion_count(&engine) == 0u);
 
-    synth_engine_percussion_trigger(&engine, PERCUSSION_BASS_DRUM, 127u, 64u);
+    synth_engine_percussion_trigger(&engine, PCM_BASS_DRUM, 127u, 64u);
     assert(synth_engine_active_percussion_count(&engine) == 1u);
     assert(render_frames(&engine, 512u, NULL, NULL) > 0u);
 
-    // Clips are at most PERCUSSION_MAX_SAMPLE_MS long.
-    render_frames(&engine, ms_to_frames(PERCUSSION_MAX_SAMPLE_MS), NULL, NULL);
+    // The bass drum is 180 ms long.
+    render_frames(&engine, ms_to_frames(180u), NULL, NULL);
     assert(synth_engine_active_percussion_count(&engine) == 0u);
 
-    // Nine triggers on eight voices: the oldest is replaced.
-    for (unsigned i = 0u; i < SYNTH_PERCUSSION_VOICE_COUNT + 1u; ++i) {
-        synth_engine_percussion_trigger(&engine, PERCUSSION_HIHAT_OPEN, 100u,
+    // Eight triggers on the seven drum voices: the oldest is replaced, and
+    // the sound effect voice stays free.
+    for (unsigned i = 0u; i < SYNTH_DRUM_VOICE_COUNT + 1u; ++i) {
+        synth_engine_percussion_trigger(&engine, PCM_HIHAT_OPEN, 100u,
                                         64u);
     }
     assert(synth_engine_active_percussion_count(&engine) ==
-           SYNTH_PERCUSSION_VOICE_COUNT);
+           SYNTH_DRUM_VOICE_COUNT);
+    assert(!synth_engine_pcm_se_active(&engine));
     synth_engine_percussion_all_off(&engine);
     assert(synth_engine_active_percussion_count(&engine) == 0u);
+}
+
+// Frames until the sound effect PCM voice has gone quiet, rendering at most
+// `limit`. Returns the number of frames it was active.
+static uint32_t frames_until_pcm_se_ends(synth_engine_t *engine,
+                                         uint32_t limit) {
+    uint32_t frames = 0u;
+    uint32_t buffer[1];
+    while (synth_engine_pcm_se_active(engine) && frames < limit) {
+        synth_engine_render(engine, buffer, 1u);
+        ++frames;
+    }
+    return frames;
+}
+
+static void test_pcm_samples_longer_than_200ms_play_to_the_end(void) {
+    // The 600 ms explosion: 16 kHz samples at 32 kHz = 2 frames per sample.
+    const ima_adpcm_clip_t *clip = pcm_sample_get(PCM_EXPLOSION);
+    assert(clip != NULL && clip->sample_count > 200u * 16u);
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_engine_pcm_se_start(&engine, PCM_EXPLOSION, 32767u, 64u);
+    assert(synth_engine_pcm_se_active(&engine));
+    const uint32_t frames =
+        frames_until_pcm_se_ends(&engine, clip->sample_count * 2u + 100u);
+    assert(frames == clip->sample_count * 2u);
+
+    // Every sample in the table plays for exactly its length x 2.
+    for (unsigned id = 0u; id < pcm_sample_count(); ++id) {
+        const ima_adpcm_clip_t *each = pcm_sample_get((uint8_t)id);
+        synth_engine_pcm_se_start(&engine, (uint8_t)id, 32767u, 64u);
+        assert(frames_until_pcm_se_ends(&engine, each->sample_count * 2u + 100u) ==
+               each->sample_count * 2u);
+    }
+}
+
+static void test_pcm_voices_are_split_between_drums_and_sound_effects(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    for (unsigned i = 0u; i < SYNTH_DRUM_VOICE_COUNT; ++i) {
+        synth_engine_percussion_trigger(&engine, PCM_HIHAT_OPEN, 100u, 64u);
+    }
+    assert(synth_engine_active_percussion_count(&engine) ==
+           SYNTH_DRUM_VOICE_COUNT);
+    // The sound effect still plays on its own voice.
+    synth_engine_pcm_se_start(&engine, PCM_HIT, 32767u, 64u);
+    assert(synth_engine_pcm_se_active(&engine));
+    assert(synth_engine_active_percussion_count(&engine) ==
+           SYNTH_PERCUSSION_VOICE_COUNT);
+    // An 8th drum steals the oldest drum, not the sound effect.
+    synth_engine_percussion_trigger(&engine, PCM_SNARE, 100u, 64u);
+    assert(synth_engine_pcm_se_active(&engine));
+    assert(engine.percussion[SYNTH_PCM_SE_VOICE].decoder.clip ==
+           pcm_sample_get(PCM_HIT));
+    assert(synth_engine_active_percussion_count(&engine) ==
+           SYNTH_PERCUSSION_VOICE_COUNT);
+    // Drum all-off and all-notes-off leave the sound effect alone.
+    synth_engine_percussion_all_off(&engine);
+    synth_engine_all_notes_off(&engine);
+    assert(synth_engine_pcm_se_active(&engine));
+    assert(synth_engine_active_percussion_count(&engine) == 1u);
+    synth_engine_pcm_se_stop(&engine);
+    assert(!synth_engine_pcm_se_active(&engine));
+
+    // A sound effect never takes a drum voice: restarting it uses the same one.
+    synth_engine_percussion_trigger(&engine, PCM_SNARE, 100u, 64u);
+    synth_engine_pcm_se_start(&engine, PCM_ZAP, 32767u, 64u);
+    synth_engine_pcm_se_start(&engine, PCM_COIN, 32767u, 64u);
+    assert(synth_engine_active_percussion_count(&engine) == 2u);
+    assert(engine.percussion[SYNTH_PCM_SE_VOICE].decoder.clip ==
+           pcm_sample_get(PCM_COIN));
 }
 
 // A resumed voice continues from the given envelope state (no attack) and
@@ -798,7 +872,7 @@ static void test_render_regression(void) {
         note_on(&engine, w, (uint8_t)(48u + 5u * w),
                 (uint8_t)(40u + 10u * w), (uint8_t)(16u * w), w);
     }
-    synth_engine_percussion_trigger(&engine, PERCUSSION_SNARE, 100u, 30u);
+    synth_engine_percussion_trigger(&engine, PCM_SNARE, 100u, 30u);
 
     uint64_t hash = 1469598103934665603ull;
     uint32_t buffer[BLOCK_FRAMES];
@@ -831,6 +905,8 @@ int main(void) {
     test_psg_noise();
     test_out_of_range_voice_is_ignored();
     test_percussion();
+    test_pcm_samples_longer_than_200ms_play_to_the_end();
+    test_pcm_voices_are_split_between_drums_and_sound_effects();
     test_resume_with_fade_in();
     test_se_slide_and_accel_step_every_2ms();
     test_se_arpeggio_and_repeat();

@@ -89,16 +89,24 @@ static void test_demo_effects(void) {
     synth_se_bank_t bank;
     synth_se_bank_init(&bank);
     synth_se_def_t def;
-    for (uint8_t slot = 0u; slot < 4u; ++slot) {
+    for (uint8_t slot = 0u; slot < 6u; ++slot) {
         assert(synth_se_decode(&bank, slot, &def));
-        assert(synth_se_used_layer_count(&def) >= 1u);
+        assert(synth_se_used_layer_count(&def) >= 1u ||
+               (def.flags & SYNTH_SE_FLAG_PCM) != 0u);
         assert(def.priority > 0u && def.volume > 0u);
+        if ((def.flags & SYNTH_SE_FLAG_PCM) != 0u) {
+            assert(pcm_sample_get(def.pcm_id) != NULL && def.pcm_volume > 0u);
+        }
     }
-    for (uint8_t slot = 4u; slot < SYNTH_SE_SLOT_COUNT; ++slot) {
+    for (uint8_t slot = 6u; slot < SYNTH_SE_SLOT_COUNT; ++slot) {
         assert(!synth_se_decode(&bank, slot, &def));
     }
-    assert(synth_se_decode(&bank, 2u, &def)); // explosion: two layers
+    assert(synth_se_decode(&bank, 2u, &def)); // explosion: two layers + PCM
     assert(synth_se_used_layer_count(&def) == 2u);
+    assert((def.flags & SYNTH_SE_FLAG_PCM) != 0u && def.pcm_id == PCM_EXPLOSION);
+    assert(synth_se_decode(&bank, 4u, &def)); // hit: PCM only
+    assert(synth_se_used_layer_count(&def) == 0u && def.pcm_id == PCM_HIT);
+    assert(synth_se_decode(&bank, 2u, &def));
     assert(def.layers[0].wave == 7u && def.layers[0].lpf != 0u);
     assert(def.layers[1].slide < 0);
 }
@@ -141,9 +149,19 @@ static void eng_set_gain(void *c, uint8_t voice, uint16_t gain) {
 static void eng_bend(void *c, uint8_t voice, int16_t bend, uint8_t range) {
     synth_engine_set_pitch_bend(c, voice, bend, range);
 }
-static void eng_percussion(void *c, percussion_sound_t sound, uint8_t velocity,
+static void eng_percussion(void *c, uint8_t pcm_id, uint8_t velocity,
                            uint8_t pan) {
-    synth_engine_percussion_trigger(c, sound, velocity, pan);
+    synth_engine_percussion_trigger(c, pcm_id, velocity, pan);
+}
+static void eng_pcm_se_start(void *c, uint8_t pcm_id, uint16_t gain,
+                             uint8_t pan) {
+    synth_engine_pcm_se_start(c, pcm_id, gain, pan);
+}
+static void eng_pcm_se_stop(void *c) {
+    synth_engine_pcm_se_stop(c);
+}
+static bool eng_pcm_se_active(void *c) {
+    return synth_engine_pcm_se_active(c);
 }
 static void eng_percussion_off(void *c) {
     synth_engine_percussion_all_off(c);
@@ -164,6 +182,9 @@ static void setup(void) {
         .set_pitch_bend = eng_bend,
         .percussion_trigger = eng_percussion,
         .percussion_all_off = eng_percussion_off,
+        .pcm_se_start = eng_pcm_se_start,
+        .pcm_se_stop = eng_pcm_se_stop,
+        .pcm_se_active = eng_pcm_se_active,
     };
     midi_synth_init(&synth, &output);
 }
@@ -301,8 +322,82 @@ static void test_layer2_delay_with_real_engine(void) {
     assert(se_voices_sounding() == 2u);
 }
 
-static void test_demo_effects_hash(void) {
+static void test_pcm_only_definition_plays_and_the_instance_ends(void) {
     setup();
+    synth_se_def_t def = {.flags = SYNTH_SE_FLAG_PCM, .priority = 4u,
+                          .volume = 255u, .pcm_id = PCM_EXPLOSION,
+                          .pcm_volume = 255u};
+    define(30u, &def);
+    send(0x9fu, 30u, 127u);
+    assert(synth_engine_pcm_se_active(&engine));
+    assert(se_voices_sounding() == 0u && synth.status.active_se_count == 1u);
+    assert(synth.status.se_played == 1u && synth.status.se_dropped == 0u);
+
+    // 600 ms at 32 kHz = 19200 frames (a multiple of 64): it ends exactly
+    // there, and the instance is released at the next advance.
+    const uint32_t frames = 600u * 32u;
+    run(frames - 64u, 0u);
+    assert(synth_engine_pcm_se_active(&engine));
+    assert(synth.status.active_se_count == 1u);
+    run(64u, 0u);
+    assert(!synth_engine_pcm_se_active(&engine));
+    assert(synth.status.active_se_count == 0u);
+}
+
+static void test_pcm_does_not_use_drum_voices_and_drums_do_not_use_it(void) {
+    setup();
+    // Seven drums busy, then a sound effect PCM: it still plays.
+    for (unsigned i = 0u; i < SYNTH_DRUM_VOICE_COUNT; ++i) {
+        send(0x99u, 46u, 100u); // open hi-hat
+    }
+    assert(synth_engine_active_percussion_count(&engine) == 7u);
+    send(0x9fu, 4u, 127u); // built-in hit (PCM only)
+    assert(synth_engine_pcm_se_active(&engine));
+    assert(synth.status.active_se_count == 1u);
+    // An 8th drum does not take the sound effect voice.
+    send(0x99u, 38u, 100u);
+    assert(synth_engine_pcm_se_active(&engine));
+    assert(engine.percussion[SYNTH_PCM_SE_VOICE].decoder.clip ==
+           pcm_sample_get(PCM_HIT));
+}
+
+static void test_pcm_se_priority_and_retrigger_with_real_engine(void) {
+    setup();
+    send(0x9fu, 2u, 127u); // explosion: priority 5, layers + PCM
+    const ima_adpcm_clip_t *voice_clip =
+        engine.percussion[SYNTH_PCM_SE_VOICE].decoder.clip;
+    assert(voice_clip == pcm_sample_get(PCM_EXPLOSION));
+    run(640u, 0u);
+    // Power-up has priority 3: its PCM is skipped, the layer plays.
+    send(0x9fu, 5u, 127u);
+    assert(engine.percussion[SYNTH_PCM_SE_VOICE].decoder.clip == voice_clip);
+    assert(synth.status.se_pcm_skipped == 1u);
+    // Hit has priority 4: skipped too. Same slot again restarts the sample.
+    send(0x9fu, 4u, 127u);
+    assert(synth.status.se_pcm_skipped == 2u);
+    const uint32_t before = engine.percussion[SYNTH_PCM_SE_VOICE].decoder.sample_index;
+    assert(before > 100u);
+    send(0x9fu, 2u, 127u);
+    assert(engine.percussion[SYNTH_PCM_SE_VOICE].decoder.sample_index < before);
+    assert(synth_engine_pcm_se_active(&engine));
+}
+
+static void test_71_stops_the_pcm(void) {
+    setup();
+    send(0x9fu, 4u, 127u);
+    run(256u, 0u);
+    assert(synth_engine_pcm_se_active(&engine));
+    midi_synth_reset(&synth); // what packet command 71 does
+    assert(!synth_engine_pcm_se_active(&engine));
+    assert(synth.status.active_se_count == 0u);
+}
+
+// The slots 0..3 as they were before the PCM: the explosion without its
+// sample. The synthesized layers are untouched by the PCM work.
+static void test_demo_effects_hash_without_pcm(void) {
+    setup();
+    const uint8_t flags = SYNTH_SE_FLAG_LAYER1 | SYNTH_SE_FLAG_LAYER2;
+    assert(midi_synth_se_define(&synth, 2u, 0u, &flags, 1u));
     uint64_t hash = 1469598103934665603ull;
     for (uint8_t slot = 0u; slot < 4u; ++slot) {
         send(0x9fu, slot, 110u);
@@ -317,8 +412,31 @@ static void test_demo_effects_hash(void) {
     hash = run(24000u, hash);
     assert(synth.status.se_played == 5u && synth.status.se_dropped == 0u);
     assert(engine.clipped_frame_count == 0u);
-    printf("synth_se demo effects hash %016llx\n", (unsigned long long)hash);
+    printf("synth_se demo effects hash (no PCM) %016llx\n",
+           (unsigned long long)hash);
     assert(hash == UINT64_C(0x789de7edd17e9005));
+}
+
+// Slots 0..5 with the PCM (the explosion gains its sample; 4 and 5 are new).
+static void test_demo_effects_hash(void) {
+    setup();
+    uint64_t hash = 1469598103934665603ull;
+    for (uint8_t slot = 0u; slot < 6u; ++slot) {
+        send(0x9fu, slot, 110u);
+        assert(synth.status.active_se_count == 1u);
+        hash = run(24000u, hash); // 750 ms: longer than any of them
+        assert(se_voices_sounding() == 0u);
+        assert(!synth_engine_pcm_se_active(&engine));
+        assert(synth.status.active_se_count == 0u);
+    }
+    send(0xceu, 0u, 0u);
+    send(0x9eu, 72u, 110u);
+    hash = run(24000u, hash);
+    assert(synth.status.se_played == 7u && synth.status.se_dropped == 0u);
+    assert(synth.status.se_pcm_skipped == 0u);
+    assert(engine.clipped_frame_count == 0u);
+    printf("synth_se demo effects hash %016llx\n", (unsigned long long)hash);
+    assert(hash == UINT64_C(0x04c66eda79056f93));
 }
 
 int main(void) {
@@ -329,6 +447,11 @@ int main(void) {
     test_bgm_yields_and_resumes_with_real_engine();
     test_non_yieldable_bgm_is_never_taken();
     test_layer2_delay_with_real_engine();
+    test_pcm_only_definition_plays_and_the_instance_ends();
+    test_pcm_does_not_use_drum_voices_and_drums_do_not_use_it();
+    test_pcm_se_priority_and_retrigger_with_real_engine();
+    test_71_stops_the_pcm();
+    test_demo_effects_hash_without_pcm();
     test_demo_effects_hash();
     puts("synth_se tests passed");
     return 0;

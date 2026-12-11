@@ -162,16 +162,34 @@ static void output_set_pitch_bend(void *context,
 }
 
 static void output_percussion_trigger(void *context,
-                                      percussion_sound_t sound,
+                                      uint8_t pcm_id,
                                       uint8_t velocity,
                                       uint8_t pan) {
     (void)context;
-    audio_i2s_percussion_trigger(sound, velocity, pan);
+    audio_i2s_percussion_trigger(pcm_id, velocity, pan);
 }
 
 static void output_percussion_all_off(void *context) {
     (void)context;
     audio_i2s_percussion_all_off();
+}
+
+static void output_pcm_se_start(void *context,
+                                uint8_t pcm_id,
+                                uint16_t gain_q15,
+                                uint8_t pan) {
+    (void)context;
+    audio_i2s_pcm_se_start(pcm_id, gain_q15, pan);
+}
+
+static void output_pcm_se_stop(void *context) {
+    (void)context;
+    audio_i2s_pcm_se_stop();
+}
+
+static bool output_pcm_se_active(void *context) {
+    (void)context;
+    return audio_i2s_pcm_se_is_active();
 }
 
 static const midi_synth_output_t audio_output = {
@@ -186,6 +204,9 @@ static const midi_synth_output_t audio_output = {
     .set_pitch_bend = output_set_pitch_bend,
     .percussion_trigger = output_percussion_trigger,
     .percussion_all_off = output_percussion_all_off,
+    .pcm_se_start = output_pcm_se_start,
+    .pcm_se_stop = output_pcm_se_stop,
+    .pcm_se_active = output_pcm_se_active,
 };
 
 static void feed_midi_byte(uint8_t byte) {

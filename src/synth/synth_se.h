@@ -70,8 +70,9 @@ typedef struct {
     uint8_t bytes[SYNTH_SE_SLOT_COUNT][SYNTH_SE_DEF_SIZE];
 } synth_se_bank_t;
 
-// Clears every slot, then loads the built-in demo effects into slots 0..3
-// (0 jump, 1 coin, 2 explosion, 3 laser). The CYD overwrites them.
+// Clears every slot, then loads the built-in demo effects into slots 0..5
+// (0 jump, 1 coin, 2 explosion with PCM, 3 laser, 4 hit (PCM only), 5 power-up
+// with PCM). The CYD overwrites them.
 void synth_se_bank_init(synth_se_bank_t *bank);
 
 // Writes bytes into a slot at `offset`. Returns false (and writes nothing)

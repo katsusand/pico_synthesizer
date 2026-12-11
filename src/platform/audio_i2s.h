@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "percussion_samples.h"
+#include "pcm_samples.h"
 #include "board_config.h"
 #include "synth_engine.h"
 
@@ -63,10 +63,14 @@ void audio_i2s_voice_set_pitch_bend(uint8_t voice_index,
                                     int16_t pitch_bend,
                                     uint8_t bend_range_semitones);
 void audio_i2s_all_notes_off(void);
-void audio_i2s_percussion_trigger(percussion_sound_t sound,
+void audio_i2s_percussion_trigger(uint8_t pcm_id,
                                   uint8_t velocity,
                                   uint8_t pan);
 void audio_i2s_percussion_all_off(void);
+// The sound effect PCM voice (see synth_engine_pcm_se_start()).
+void audio_i2s_pcm_se_start(uint8_t pcm_id, uint16_t gain_q15, uint8_t pan);
+void audio_i2s_pcm_se_stop(void);
+bool audio_i2s_pcm_se_is_active(void);
 // Sample frames rendered since start. Wraps at 2^32 (about 37 hours); take
 // differences with unsigned arithmetic.
 uint32_t audio_i2s_sample_frames(void);

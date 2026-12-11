@@ -43,7 +43,7 @@ add_executable(pico_synthesizer
         src/input/midi_parser.c
         src/input/midi_synth.c
         src/synth/ima_adpcm.c
-        src/synth/percussion_samples.c
+        src/synth/pcm_samples.c
         src/synth/synth_adsr.c
         src/synth/synth_engine.c
         src/synth/synth_lpf.c

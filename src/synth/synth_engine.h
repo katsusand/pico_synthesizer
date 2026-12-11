@@ -12,7 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "percussion_samples.h"
+#include "pcm_samples.h"
 #include "synth_adsr.h"
 #include "synth_config.h"
 #include "synth_se.h"
@@ -187,11 +187,26 @@ void synth_engine_set_pitch_bend(synth_engine_t *engine,
 // Releases every voice now and stops every percussion voice.
 void synth_engine_all_notes_off(synth_engine_t *engine);
 
+// Plays sample pcm_id on a drum voice (0..SYNTH_DRUM_VOICE_COUNT-1); the
+// oldest drum voice is stolen when all are busy. Never touches the sound
+// effect PCM voice. Ignored for velocity 0 or an unknown pcm_id.
 void synth_engine_percussion_trigger(synth_engine_t *engine,
-                                     percussion_sound_t sound,
+                                     uint8_t pcm_id,
                                      uint8_t velocity,
                                      uint8_t pan);
+// Stops the drum voices (the sound effect PCM voice is left to its owner).
 void synth_engine_percussion_all_off(synth_engine_t *engine);
+
+// Sound effect PCM: plays sample pcm_id on the dedicated voice, restarting it
+// if it is busy. gain_q15 is the final volume (Q1.15, unity = 32767). Ignored
+// for an unknown pcm_id.
+void synth_engine_pcm_se_start(synth_engine_t *engine,
+                               uint8_t pcm_id,
+                               uint16_t gain_q15,
+                               uint8_t pan);
+void synth_engine_pcm_se_stop(synth_engine_t *engine);
+// True while the sound effect PCM voice sounds.
+bool synth_engine_pcm_se_active(const synth_engine_t *engine);
 
 // Renders frame_count stereo frames. Each frame is the left sample in bits
 // 31..16 and the right sample in bits 15..0 (signed 16-bit), as the I2S PIO

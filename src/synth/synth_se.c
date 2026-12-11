@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "pcm_samples.h"
+
 static uint16_t read_u16(const uint8_t *bytes) {
     return (uint16_t)(bytes[0] | ((unsigned)bytes[1] << 8));
 }
@@ -109,7 +111,7 @@ bool synth_se_bank_write(synth_se_bank_t *bank,
     return true;
 }
 
-// --- Built-in demo effects (slots 0..3) -------------------------------------
+// --- Built-in demo effects (slots 0..5) -------------------------------------
 // They make the console `SE <slot>` command usable without the CYD. Notes are
 // given as note * 256; slide is 1/256 semitone per ms.
 
@@ -140,10 +142,12 @@ void synth_se_bank_init(synth_se_bank_t *bank) {
     });
 
     // 2 explosion: white noise whose low-pass closes (layer 1) over a low sine
-    // thump that falls about 9 semitones (layer 2).
+    // thump that falls about 9 semitones (layer 2), and the explosion sample.
     load_demo(bank, 2u, &(synth_se_def_t){
-        .flags = SYNTH_SE_FLAG_LAYER1 | SYNTH_SE_FLAG_LAYER2, .priority = 5u,
-        .volume = 255u,
+        .flags = SYNTH_SE_FLAG_LAYER1 | SYNTH_SE_FLAG_LAYER2 |
+                 SYNTH_SE_FLAG_PCM,
+        .priority = 5u, .volume = 255u,
+        .pcm_id = PCM_EXPLOSION, .pcm_volume = 255u,
         .layers[0] = {.wave = 7u, .volume = 220u, .pitch = NOTE(60u),
                       .attack = 1u, .hold = 10u, .decay = 60u, .punch = 128u,
                       .lpf = 200u, .lpf_sweep = -1},
@@ -162,5 +166,20 @@ void synth_se_bank_init(synth_se_bank_t *bank) {
         .layers[1] = {.wave = 10u, .volume = 100u, .pitch = NOTE(84u),
                       .slide = -50, .duty = 128u, .duty_sweep = -1,
                       .attack = 1u, .hold = 6u, .decay = 20u},
+    });
+
+    // 4 hit: the punch sample alone (no layer, so it takes no melodic voice).
+    load_demo(bank, 4u, &(synth_se_def_t){
+        .flags = SYNTH_SE_FLAG_PCM, .priority = 4u, .volume = 255u,
+        .pcm_id = PCM_HIT, .pcm_volume = 255u,
+    });
+
+    // 5 power-up: a rising triangle with the whoosh sample under it.
+    load_demo(bank, 5u, &(synth_se_def_t){
+        .flags = SYNTH_SE_FLAG_LAYER1 | SYNTH_SE_FLAG_PCM,
+        .priority = 3u, .volume = 255u,
+        .pcm_id = PCM_POWERUP, .pcm_volume = 200u,
+        .layers[0] = {.wave = 4u, .volume = 150u, .pitch = NOTE(60u),
+                      .slide = 20, .attack = 5u, .hold = 40u, .decay = 20u},
     });
 }

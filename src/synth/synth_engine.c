@@ -8,7 +8,10 @@
 
 static_assert(SYNTH_WAVETABLE_SIZE == 1024u,
               "The initial renderer requires a 1024-sample wavetable");
-static_assert(SYNTH_SAMPLE_RATE_HZ == PERCUSSION_SAMPLE_RATE_HZ * 2u,
+static_assert(SYNTH_DRUM_VOICE_COUNT + 1u == SYNTH_PERCUSSION_VOICE_COUNT &&
+                  SYNTH_PCM_SE_VOICE == SYNTH_DRUM_VOICE_COUNT,
+              "7 drum voices plus 1 dedicated sound effect PCM voice");
+static_assert(SYNTH_SAMPLE_RATE_HZ == PCM_SAMPLE_RATE_HZ * 2u,
               "The percussion renderer expects a 2x 16 kHz to 32 kHz rate");
 
 // Wave 10 at the default duty, in wavetable entries.
@@ -424,7 +427,7 @@ static int find_percussion_voice(const synth_engine_t *engine) {
     int selected = -1;
     uint32_t oldest_age = UINT32_MAX;
     for (unsigned voice_index = 0u;
-         voice_index < SYNTH_PERCUSSION_VOICE_COUNT;
+         voice_index < SYNTH_DRUM_VOICE_COUNT;
          ++voice_index) {
         const synth_percussion_voice_t *voice =
             &engine->percussion[voice_index];
@@ -447,7 +450,7 @@ static void percussion_voice_stop(synth_percussion_voice_t *voice) {
 static void percussion_voice_start(synth_engine_t *engine,
                                    synth_percussion_voice_t *voice,
                                    const ima_adpcm_clip_t *clip,
-                                   uint8_t velocity,
+                                   uint16_t gain_q15,
                                    uint8_t pan) {
     ima_adpcm_decoder_init(&voice->decoder, clip);
     if (!ima_adpcm_decoder_next(&voice->decoder, &voice->current_sample)) {
@@ -459,7 +462,7 @@ static void percussion_voice_start(synth_engine_t *engine,
         ima_adpcm_decoder_next(&voice->decoder, &voice->next_sample);
     voice->subframe = 0u;
     voice->age = ++engine->percussion_age;
-    voice->velocity_gain_q15 = velocity_gain_q15(velocity);
+    voice->velocity_gain_q15 = gain_q15;
     voice->pan_left_gain_q15 = pan_gain_q15(127u - pan);
     voice->pan_right_gain_q15 = pan_gain_q15(pan);
     voice->active = true;
@@ -690,13 +693,13 @@ void synth_engine_all_notes_off(synth_engine_t *engine) {
 }
 
 void synth_engine_percussion_trigger(synth_engine_t *engine,
-                                     percussion_sound_t sound,
+                                     uint8_t pcm_id,
                                      uint8_t velocity,
                                      uint8_t pan) {
-    if (sound >= PERCUSSION_SOUND_COUNT || velocity == 0u) {
+    if (velocity == 0u) {
         return;
     }
-    const ima_adpcm_clip_t *clip = percussion_sample_get(sound);
+    const ima_adpcm_clip_t *clip = pcm_sample_get(pcm_id);
     if (clip == NULL) {
         return;
     }
@@ -706,17 +709,40 @@ void synth_engine_percussion_trigger(synth_engine_t *engine,
         percussion_voice_start(engine,
                                &engine->percussion[voice_index],
                                clip,
-                               velocity,
+                               velocity_gain_q15(velocity),
                                pan > 127u ? 127u : pan);
     }
 }
 
 void synth_engine_percussion_all_off(synth_engine_t *engine) {
     for (unsigned voice_index = 0u;
-         voice_index < SYNTH_PERCUSSION_VOICE_COUNT;
+         voice_index < SYNTH_DRUM_VOICE_COUNT;
          ++voice_index) {
         percussion_voice_stop(&engine->percussion[voice_index]);
     }
+}
+
+void synth_engine_pcm_se_start(synth_engine_t *engine,
+                               uint8_t pcm_id,
+                               uint16_t gain_q15,
+                               uint8_t pan) {
+    const ima_adpcm_clip_t *clip = pcm_sample_get(pcm_id);
+    if (clip == NULL) {
+        return;
+    }
+    percussion_voice_start(engine,
+                           &engine->percussion[SYNTH_PCM_SE_VOICE],
+                           clip,
+                           gain_q15,
+                           pan > 127u ? 127u : pan);
+}
+
+void synth_engine_pcm_se_stop(synth_engine_t *engine) {
+    percussion_voice_stop(&engine->percussion[SYNTH_PCM_SE_VOICE]);
+}
+
+bool synth_engine_pcm_se_active(const synth_engine_t *engine) {
+    return engine->percussion[SYNTH_PCM_SE_VOICE].active;
 }
 
 void synth_engine_render(synth_engine_t *engine,

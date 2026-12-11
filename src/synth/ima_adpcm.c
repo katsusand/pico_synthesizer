@@ -52,7 +52,7 @@ bool ima_adpcm_decoder_next(ima_adpcm_decoder_t *decoder,
         return true;
     }
 
-    const uint32_t nibble_index = (uint32_t)decoder->sample_index - 1u;
+    const uint32_t nibble_index = decoder->sample_index - 1u;
     if ((nibble_index >> 1u) >= decoder->clip->data_size) {
         return false;
     }

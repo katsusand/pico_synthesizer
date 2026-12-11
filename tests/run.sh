@@ -14,7 +14,7 @@ cc_flags=(-std=c11 -Wall -Wextra -Werror -g -O1
 # Sources under src/; the platform layer needs the Pico SDK and is not tested.
 engine_sources=(synth/synth_engine.c synth/synth_patches.c synth/synth_adsr.c
                 synth/synth_pitch.c synth/synth_se.c synth/synth_lpf.c
-                synth/waveforms.c synth/percussion_samples.c synth/ima_adpcm.c)
+                synth/waveforms.c synth/pcm_samples.c synth/ima_adpcm.c)
 
 build_and_run() {
     local name="$1"
@@ -34,7 +34,7 @@ build_and_run test_midi_parser tests/test_midi_parser.c input/midi_parser.c
 build_and_run test_synth_adsr tests/test_synth_adsr.c synth/synth_adsr.c
 build_and_run test_synth_pitch tests/test_synth_pitch.c synth/synth_pitch.c
 build_and_run test_ima_adpcm tests/test_ima_adpcm.c synth/ima_adpcm.c \
-    synth/percussion_samples.c
+    synth/pcm_samples.c
 build_and_run test_synth_engine tests/test_synth_engine.c \
     "${engine_sources[@]}"
 build_and_run test_midi_synth tests/test_midi_synth.c input/midi_synth.c \

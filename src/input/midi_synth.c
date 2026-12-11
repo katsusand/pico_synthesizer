@@ -49,7 +49,7 @@ static void refresh_status(midi_synth_t *synth) {
         }
     }
     uint8_t sound_effects = 0u;
-    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
         if (synth->se[i].used) {
             ++sound_effects;
         }
@@ -309,7 +309,7 @@ static unsigned se_voice_count(const midi_synth_se_t *se) {
 
 static unsigned se_voices_in_use(const midi_synth_t *synth) {
     unsigned count = 0u;
-    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
         if (synth->se[i].used) {
             count += se_voice_count(&synth->se[i]);
         }
@@ -363,6 +363,10 @@ static void se_stop(midi_synth_t *synth,
             midi_synth_release_voice(synth, voice);
         }
     }
+    if (se->pcm) {
+        synth->output.pcm_se_stop(synth->output.context);
+        se->pcm = false;
+    }
     se->used = false;
 }
 
@@ -370,9 +374,11 @@ static void se_stop(midi_synth_t *synth,
 // `priority`, the oldest on a tie. Returns -1 if there is none.
 static int se_find_victim(const midi_synth_t *synth, uint8_t priority) {
     int selected = -1;
-    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
         const midi_synth_se_t *se = &synth->se[i];
-        if (!se->used || se->priority > priority) {
+        // An instance with only the PCM has no voice to give.
+        if (!se->used || se->priority > priority ||
+            se_voice_count(se) == 0u) {
             continue;
         }
         if (selected < 0 || se->priority < synth->se[selected].priority ||
@@ -382,6 +388,38 @@ static int se_find_victim(const midi_synth_t *synth, uint8_t priority) {
         }
     }
     return selected;
+}
+
+// The instance that holds the PCM voice, or -1. An instance whose sample has
+// ended (se_service has not noticed yet) lets go of it here.
+static int se_pcm_owner(midi_synth_t *synth) {
+    const bool sounding = synth->output.pcm_se_active(synth->output.context);
+    int owner = -1;
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
+        midi_synth_se_t *se = &synth->se[i];
+        if (!se->used || !se->pcm) {
+            continue;
+        }
+        if (sounding) {
+            owner = (int)i;
+        } else {
+            se->pcm = false;
+            if (se_voice_count(se) == 0u) {
+                se->used = false;
+            }
+        }
+    }
+    return owner;
+}
+
+// Takes the PCM voice away from an instance; the instance ends if that was
+// all it had left.
+static void se_stop_pcm(midi_synth_t *synth, midi_synth_se_t *se) {
+    synth->output.pcm_se_stop(synth->output.context);
+    se->pcm = false;
+    if (se_voice_count(se) == 0u) {
+        se->used = false;
+    }
 }
 
 static void se_play(midi_synth_t *synth,
@@ -401,16 +439,19 @@ static void se_play(midi_synth_t *synth,
     if ((def.flags & SYNTH_SE_FLAG_LAYER2) != 0u) {
         used_layers[needed++] = 1u;
     }
-    // TODO(stage 3): when (def.flags & SYNTH_SE_FLAG_PCM) is set, start the
-    // sample pcm_id at pcm_volume on the dedicated PCM voice here.
-    if (needed == 0u) {
+    bool want_pcm = (def.flags & SYNTH_SE_FLAG_PCM) != 0u;
+    if (want_pcm && pcm_sample_get(def.pcm_id) == NULL) {
+        want_pcm = false; // unknown sample: no PCM part
+        ++synth->status.se_pcm_skipped;
+    }
+    if (needed == 0u && !want_pcm) {
         return;
     }
 
     // The same slot again: the old sound stops, its voices carry over.
     uint8_t pool[SYNTH_SE_LAYER_COUNT];
     unsigned pool_count = 0u;
-    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
         if (synth->se[i].used && synth->se[i].slot == slot) {
             se_stop(synth, &synth->se[i], pool, &pool_count);
         }
@@ -446,19 +487,38 @@ static void se_play(midi_synth_t *synth,
         midi_synth_release_voice(synth, pool[--pool_count]);
     }
 
+    // The PCM voice: free, or taken from an instance that is not stronger
+    // (priority higher or equal wins); otherwise the PCM part is skipped.
+    bool play_pcm = false;
+    if (want_pcm) {
+        const int owner = se_pcm_owner(synth);
+        if (owner < 0) {
+            play_pcm = true;
+        } else if (synth->se[owner].priority <= def.priority) {
+            se_stop_pcm(synth, &synth->se[owner]);
+            play_pcm = true;
+        } else {
+            ++synth->status.se_pcm_skipped;
+        }
+    }
+
     midi_synth_se_t *se = NULL;
-    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES && got > 0u; ++i) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES && (got > 0u || play_pcm);
+         ++i) {
         if (!synth->se[i].used) {
             se = &synth->se[i];
             break;
         }
     }
     if (se == NULL) {
-        // No voice (or, impossibly, no free instance).
+        // Nothing to play (no voice and no PCM), or, impossibly, no free
+        // instance.
         while (got > 0u) {
             midi_synth_release_voice(synth, voices[--got]);
         }
-        ++synth->status.se_dropped;
+        if (needed > 0u) {
+            ++synth->status.se_dropped;
+        }
         refresh_status(synth);
         return;
     }
@@ -491,6 +551,14 @@ static void se_play(midi_synth_t *synth,
             se_start_layer(synth, se, entry);
         }
     }
+    if (play_pcm) {
+        se->pcm = true;
+        synth->output.pcm_se_start(
+            synth->output.context,
+            def.pcm_id,
+            se_gain_q15(channel_gain, velocity, def.volume, def.pcm_volume),
+            64u);
+    }
     ++synth->status.se_played;
     refresh_status(synth);
 }
@@ -498,7 +566,7 @@ static void se_play(midi_synth_t *synth,
 // Called from midi_synth_advance(): starts layers whose delay has passed and
 // gives back the voices of layers that have ended.
 static void se_service(midi_synth_t *synth, uint32_t frames) {
-    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
         midi_synth_se_t *se = &synth->se[i];
         if (!se->used) {
             continue;
@@ -523,7 +591,10 @@ static void se_service(midi_synth_t *synth, uint32_t frames) {
                 midi_synth_release_voice(synth, voice);
             }
         }
-        if (se_voice_count(se) == 0u) {
+        if (se->pcm && !synth->output.pcm_se_active(synth->output.context)) {
+            se->pcm = false; // the sample has ended
+        }
+        if (se_voice_count(se) == 0u && !se->pcm) {
             se->used = false;
         }
     }
@@ -559,10 +630,10 @@ static void handle_note_on(midi_synth_t *synth,
             return;
         }
 
-        percussion_sound_t sound;
-        if (percussion_sound_from_midi_note(note_number, &sound)) {
+        uint8_t pcm_id;
+        if (pcm_drum_from_midi_note(note_number, &pcm_id)) {
             synth->output.percussion_trigger(synth->output.context,
-                                             sound,
+                                             pcm_id,
                                              velocity,
                                              64u);
             ++synth->status.note_on_count;
@@ -705,7 +776,7 @@ void midi_synth_init(midi_synth_t *synth, const midi_synth_output_t *output) {
     }
     synth->output = *output;
     synth_se_bank_init(&synth->se_bank);
-    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
         for (unsigned k = 0u; k < SYNTH_SE_LAYER_COUNT; ++k) {
             synth->se[i].layers[k].voice = -1;
         }
@@ -722,7 +793,7 @@ bool midi_synth_se_define(midi_synth_t *synth,
 }
 
 void midi_synth_se_stop_all(midi_synth_t *synth) {
-    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_INSTANCES; ++i) {
         if (synth->se[i].used) {
             se_stop(synth, &synth->se[i], NULL, NULL);
         }

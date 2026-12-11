@@ -266,11 +266,11 @@ void audio_i2s_all_notes_off(void) {
     restore_interrupts(interrupt_state);
 }
 
-void audio_i2s_percussion_trigger(percussion_sound_t sound,
+void audio_i2s_percussion_trigger(uint8_t pcm_id,
                                   uint8_t velocity,
                                   uint8_t pan) {
     const uint32_t interrupt_state = save_and_disable_interrupts();
-    synth_engine_percussion_trigger(&engine, sound, velocity, pan);
+    synth_engine_percussion_trigger(&engine, pcm_id, velocity, pan);
     restore_interrupts(interrupt_state);
 }
 
@@ -278,6 +278,25 @@ void audio_i2s_percussion_all_off(void) {
     const uint32_t interrupt_state = save_and_disable_interrupts();
     synth_engine_percussion_all_off(&engine);
     restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_pcm_se_start(uint8_t pcm_id, uint16_t gain_q15, uint8_t pan) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_pcm_se_start(&engine, pcm_id, gain_q15, pan);
+    restore_interrupts(interrupt_state);
+}
+
+void audio_i2s_pcm_se_stop(void) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_pcm_se_stop(&engine);
+    restore_interrupts(interrupt_state);
+}
+
+bool audio_i2s_pcm_se_is_active(void) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    const bool active = synth_engine_pcm_se_active(&engine);
+    restore_interrupts(interrupt_state);
+    return active;
 }
 
 uint32_t audio_i2s_sample_frames(void) {
