@@ -116,7 +116,9 @@ typedef struct {
     synth_voice_t voices[SYNTH_VOICE_COUNT];
     synth_percussion_voice_t percussion[SYNTH_PERCUSSION_VOICE_COUNT];
     uint32_t percussion_age;
-    uint32_t clipped_frame_count;
+    uint32_t clipped_frame_count; // frames that reached the final safety clamp
+    uint32_t limited_block_count; // blocks the limiter played with gain < 1
+    uint16_t limiter_gain_q15;    // current limiter gain (32768 = unity)
     uint32_t control_counter; // frames since the last control step
 } synth_engine_t;
 

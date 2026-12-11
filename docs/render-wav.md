@@ -32,6 +32,7 @@ render_wav [options] -o out.wav
 | `--length MS` | 全体の長さを固定する（自動の終わりより優先。それより後のイベントは捨てる） |
 | `--yield CH...` | 旋律のチャンネル（1〜16）に、時刻0でCC 80 = 127を送る（効果音にボイスを譲る） |
 | `--hash` | サンプルのバイト列のFNV-1a 64（16桁の16進）を標準出力に書く。テストが使う |
+| `--stats` | ピークとRMS（dBFS）と、100 msの窓の最大のRMSを標準出力に書く（次の節） |
 
 同じ時刻のイベントは、`--yield`、`sound.txt`、`--se`と`--se-note`の順に処理する。
 不正な入力（行の形、時刻が戻る、未知のオプション、範囲外のslotなど）は、行番号つきの
@@ -40,11 +41,22 @@ render_wav [options] -o out.wav
 終わりに、標準エラーへ1行の要約を書く。
 
 ```text
-render_wav: 4.270 s (136640 frames), peak 32288, clipped 0 frames, se_played 6, se_dropped 0, se_pcm_skipped 0, packet_errors 0
+render_wav: 4.270 s (136640 frames), peak 28472, limited 0 blocks, clipped 0 frames, se_played 6, se_dropped 0, se_pcm_skipped 0, packet_errors 0
 ```
 
-長さ、ピーク（絶対値、満杯は32768）、飽和したフレーム数、効果音の数、捨てたパケットの数。
+長さ、ピーク（絶対値、満杯は32768）、リミッターが働いたブロック数、安全クランプに掛かったフレーム数、効果音の数、捨てたパケットの数。
 `72`のslotが範囲外などで捨てたパケットは、エラー終了にはせず、`packet_errors`に数える。
+
+## 音量の測定（`--stats`）
+
+```text
+stats: peak 28472 (-1.2 dBFS), rms -18.2 dBFS, max 100 ms rms -13.3 dBFS
+```
+
+ピーク、全体のRMS、100 msの窓（10 msずつずらす）の最大のRMS。dBFSは満杯（32768）を0とし、
+RMSは左右を合わせた値。音の大きさを比べるには、全体のRMSでなく窓の最大を使う（全体は無音を
+含む）。100 msに満たない音は、足りない分を無音として数える。基準のレベルは
+[game-sound.md](game-sound.md)の10章。
 
 ## sound.txtの形
 
@@ -93,5 +105,5 @@ tools/render_wav/build/render_wav --se-note 1:72 -o /tmp/coin_up.wav   # coinを
   数ブロックのずれが出る。ここでは決まった順番なので、同じ入力から毎回同じ出力になる
   （ハッシュで回帰を見られる）。UARTの転送の時間（115,200 baudで、約0.087 ms / byte）、
   SUMやエスケープ、アンダーランも再現しない（`sound.txt`はパケットの形になる前の中身）
-- 出力はクリップしたまま（実機のI2Sの出力と同じ。ミキサーが16 bitに収めている）。
-  飽和は要約の`clipped`で分かる
+- 出力はミキサーのリミッターの後の値のまま（実機のI2Sの出力と同じ）。リミッターが働いた
+  ブロックは要約の`limited`、最後の安全クランプに掛かったフレームは`clipped`で分かる

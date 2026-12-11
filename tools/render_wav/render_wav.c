@@ -4,6 +4,7 @@
 // engine simulator (cyd_game_engine "--export"). See docs/render-wav.md.
 
 #include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -251,8 +252,51 @@ static void usage(FILE *out) {
         "  --tail MS           time after the last event (default 1000)\n"
         "  --length MS         fixed total length\n"
         "  --yield CH...       CC 80 = 127 on BGM channels 1..16 at t=0\n"
-        "  --hash              print the FNV-1a 64 of the sample bytes\n",
+        "  --hash              print the FNV-1a 64 of the sample bytes\n"
+        "  --stats             print peak and RMS (dBFS) and the loudest 100 ms\n",
         out);
+}
+
+// --- Level statistics --------------------------------------------------------
+
+#define STATS_WINDOW_FRAMES (SYNTH_SAMPLE_RATE_HZ / 10u)  // 100 ms
+#define STATS_HOP_FRAMES (SYNTH_SAMPLE_RATE_HZ / 100u)    // 10 ms
+
+static double to_dbfs(double amplitude) {
+    return amplitude <= 0.0 ? -120.0 : 20.0 * log10(amplitude / 32768.0);
+}
+
+// Prints the peak, the RMS of the whole render and the loudest 100 ms window
+// (sliding by 10 ms), all in dBFS of the two channels together. The window RMS
+// is what to compare between sounds: the whole-render RMS includes silence.
+// A sound that is centered (pan 64) is 3 dB below its mono level.
+static void print_stats(const uint8_t *pcm, uint32_t frames, int peak) {
+    double *prefix = malloc(((size_t)frames + 1u) * sizeof(double));
+    if (prefix == NULL) {
+        die("out of memory");
+    }
+    prefix[0] = 0.0;
+    for (uint32_t i = 0u; i < frames; ++i) {
+        const int16_t left = (int16_t)(pcm[i * 4u] | (pcm[i * 4u + 1u] << 8));
+        const int16_t right =
+            (int16_t)(pcm[i * 4u + 2u] | (pcm[i * 4u + 3u] << 8));
+        prefix[i + 1u] = prefix[i] + ((double)left * left + (double)right * right) * 0.5;
+    }
+    double best = 0.0;
+    // Windows start every 10 ms; samples past the end count as silence, so a
+    // sound shorter than 100 ms is diluted the same way as in a longer render.
+    for (uint32_t start = 0u; start < frames; start += STATS_HOP_FRAMES) {
+        const uint32_t end = start + STATS_WINDOW_FRAMES < frames
+                                 ? start + STATS_WINDOW_FRAMES
+                                 : frames;
+        const double mean =
+            (prefix[end] - prefix[start]) / (double)STATS_WINDOW_FRAMES;
+        best = mean > best ? mean : best;
+    }
+    const double total = frames != 0u ? prefix[frames] / frames : 0.0;
+    printf("stats: peak %d (%.1f dBFS), rms %.1f dBFS, max 100 ms rms %.1f dBFS\n",
+           peak, to_dbfs(peak), to_dbfs(sqrt(total)), to_dbfs(sqrt(best)));
+    free(prefix);
 }
 
 // --- Rendering -------------------------------------------------------------
@@ -385,6 +429,7 @@ int main(int argc, char **argv) {
     bool have_length = false;
     uint32_t length_ms = 0u;
     bool print_hash = false;
+    bool want_stats = false;
     event_list_t events = {0};
 
     for (int i = 1; i < argc; ++i) {
@@ -395,6 +440,8 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(arg, "--hash") == 0) {
             print_hash = true;
+        } else if (strcmp(arg, "--stats") == 0) {
+            want_stats = true;
         } else if (strcmp(arg, "--yield") == 0) {
             if (!has_value || argv[i + 1][0] == '-') {
                 die("--yield needs at least one channel (1..16)");
@@ -441,9 +488,9 @@ int main(int argc, char **argv) {
             die("unknown option: %s", arg);
         }
     }
-    if (out_path == NULL && !print_hash) {
+    if (out_path == NULL && !print_hash && !want_stats) {
         usage(stderr);
-        die("-o out.wav is required");
+        die("-o out.wav (or --hash, --stats) is required");
     }
 
     if (sound_path != NULL) {
@@ -541,13 +588,17 @@ int main(int argc, char **argv) {
     if (print_hash) {
         printf("%016llx\n", (unsigned long long)hash);
     }
+    if (want_stats) {
+        print_stats(pcm, frame_count, peak);
+    }
     const midi_status_t *status = &synth.status;
     fprintf(stderr,
-            "render_wav: %.3f s (%u frames), peak %d, clipped %u frames, "
+            "render_wav: %.3f s (%u frames), peak %d, limited %u blocks, clipped %u frames, "
             "se_played %u, se_dropped %u, se_pcm_skipped %u, "
             "packet_errors %u\n",
             (double)frame_count / SYNTH_SAMPLE_RATE_HZ, frame_count, peak,
-            engine.clipped_frame_count, status->se_played, status->se_dropped,
+            engine.limited_block_count, engine.clipped_frame_count,
+            status->se_played, status->se_dropped,
             status->se_pcm_skipped, status->packet_errors);
     free(pcm);
     free(events.items);

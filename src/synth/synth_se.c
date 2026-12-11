@@ -129,14 +129,14 @@ void synth_se_bank_init(synth_se_bank_t *bank) {
     // 0 jump: 1/2 pulse sliding up one octave in about 100 ms.
     load_demo(bank, 0u, &(synth_se_def_t){
         .flags = SYNTH_SE_FLAG_LAYER1, .priority = 2u, .volume = 255u,
-        .layers[0] = {.wave = 1u, .volume = 200u, .pitch = NOTE(60u),
+        .layers[0] = {.wave = 1u, .volume = 255u, .pitch = NOTE(60u),
                       .slide = 26, .attack = 1u, .hold = 8u, .decay = 12u},
     });
 
     // 1 coin: 1/4 pulse, B5 then E6 (+5 semitones) after 80 ms.
     load_demo(bank, 1u, &(synth_se_def_t){
         .flags = SYNTH_SE_FLAG_LAYER1, .priority = 3u, .volume = 255u,
-        .layers[0] = {.wave = 2u, .volume = 180u, .pitch = NOTE(83u),
+        .layers[0] = {.wave = 2u, .volume = 255u, .pitch = NOTE(83u),
                       .arp_step = 5, .arp_time = 20u, .attack = 1u,
                       .hold = 30u, .decay = 20u},
     });
@@ -147,11 +147,11 @@ void synth_se_bank_init(synth_se_bank_t *bank) {
         .flags = SYNTH_SE_FLAG_LAYER1 | SYNTH_SE_FLAG_LAYER2 |
                  SYNTH_SE_FLAG_PCM,
         .priority = 5u, .volume = 255u,
-        .pcm_id = PCM_EXPLOSION, .pcm_volume = 255u,
-        .layers[0] = {.wave = 7u, .volume = 220u, .pitch = NOTE(60u),
+        .pcm_id = PCM_EXPLOSION, .pcm_volume = 160u,
+        .layers[0] = {.wave = 7u, .volume = 160u, .pitch = NOTE(60u),
                       .attack = 1u, .hold = 10u, .decay = 60u, .punch = 128u,
                       .lpf = 200u, .lpf_sweep = -1},
-        .layers[1] = {.wave = 0u, .volume = 255u, .pitch = NOTE(36u),
+        .layers[1] = {.wave = 0u, .volume = 170u, .pitch = NOTE(36u),
                       .slide = -8, .attack = 1u, .hold = 5u, .decay = 40u},
     });
 
@@ -160,10 +160,10 @@ void synth_se_bank_init(synth_se_bank_t *bank) {
     load_demo(bank, 3u, &(synth_se_def_t){
         .flags = SYNTH_SE_FLAG_LAYER1 | SYNTH_SE_FLAG_LAYER2, .priority = 3u,
         .volume = 255u,
-        .layers[0] = {.wave = 6u, .volume = 200u, .pitch = NOTE(96u),
+        .layers[0] = {.wave = 6u, .volume = 255u, .pitch = NOTE(96u),
                       .slide = -50, .vib_depth = 8u, .vib_rate = 120u,
                       .attack = 1u, .hold = 6u, .decay = 20u},
-        .layers[1] = {.wave = 10u, .volume = 100u, .pitch = NOTE(84u),
+        .layers[1] = {.wave = 10u, .volume = 130u, .pitch = NOTE(84u),
                       .slide = -50, .duty = 128u, .duty_sweep = -1,
                       .attack = 1u, .hold = 6u, .decay = 20u},
     });
@@ -179,7 +179,7 @@ void synth_se_bank_init(synth_se_bank_t *bank) {
         .flags = SYNTH_SE_FLAG_LAYER1 | SYNTH_SE_FLAG_PCM,
         .priority = 3u, .volume = 255u,
         .pcm_id = PCM_POWERUP, .pcm_volume = 200u,
-        .layers[0] = {.wave = 4u, .volume = 150u, .pitch = NOTE(60u),
+        .layers[0] = {.wave = 4u, .volume = 200u, .pitch = NOTE(60u),
                       .slide = 20, .attack = 5u, .hold = 40u, .decay = 20u},
     });
 }

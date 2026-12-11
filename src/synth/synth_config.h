@@ -19,11 +19,26 @@
 #define SYNTH_DRUM_VOICE_COUNT       7u
 #define SYNTH_PCM_SE_VOICE           7u
 #define SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES 2u
-// Fixed 8-voice headroom. With the renderer's 12-bit-to-16-bit output scale
-// and equal-power pan, this keeps even full-level hard-panned unison voices
-// within the signed 16-bit output range before the final safety clamp.
-#define SYNTH_VOICE_MIX_GAIN_Q15   8192u // 0.25 in Q1.15
+// Level plan (docs/game-sound.md, "音量"). A mixer gain of 1.0 is a 12-bit
+// waveform (peak 2047) or a 16-bit PCM sample played as it is, and the output
+// stage scales the mix by 8 (12 bits to 16 bits) times the master gain.
+// A melodic voice at full volume, centered, lands at about -19 dBFS RMS
+// (a 100 ms window of both channels). PCM samples are normalized by
+// tools/generate_pcm_samples.py to the same loudness at unity gain; the PCM
+// gain is 1/8 because a PCM sample is already 16-bit.
+// With 8 voices at full level the mix can pass full scale; the limiter below
+// brings it back.
+#define SYNTH_VOICE_MIX_GAIN_Q15   16384u // 0.5 in Q1.15
 #define SYNTH_PERCUSSION_MIX_GAIN_Q15 4096u // 0.125 in Q1.15
+// Master volume of the whole mix, Q1.15 (32768 = 1.0, the most). Lower it to
+// leave more headroom for the limiter.
+#define SYNTH_MASTER_GAIN_Q15      32768u
+// Limiter: the 64-frame block's peak (both channels) is brought down to this
+// level when it is over it. The gain drops at once, so a block never goes over,
+// and comes back over about 2^SHIFT blocks (2 ms each): 64 ms for 5.
+#define SYNTH_LIMITER_THRESHOLD    32767
+#define SYNTH_LIMITER_BLOCK_FRAMES 64u
+#define SYNTH_LIMITER_RELEASE_SHIFT 5u
 // Waveforms. The numbers are a contract: Programs and sound effect layers use
 // them. 0 sine, 1..3 pulse (1/2, 1/4, 1/8), 4 triangle, 5 rising saw,
 // 6 falling saw (all tables), 7 white noise, 8 PSG noise (15-bit LFSR, long

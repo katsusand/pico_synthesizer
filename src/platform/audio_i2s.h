@@ -16,6 +16,7 @@ typedef struct {
     uint32_t dma_interrupt_count;
     uint32_t underrun_count;
     uint32_t clipped_frame_count;
+    uint32_t limited_block_count;
     uint32_t sample_frames;
     uint32_t pio_clock_hz;
     uint8_t active_voice_count;

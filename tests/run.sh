@@ -54,6 +54,15 @@ for f in wavetables.c wavetables.h; do
     }
 done
 
+# The committed PCM table must be what the generator makes now.
+python3 -I "$root/tools/generate_pcm_samples.py" > "$out/pcm_samples.c" \
+    2>/dev/null
+cmp "$out/pcm_samples.c" "$root/src/synth/pcm_samples.c" || {
+    echo "src/synth/pcm_samples.c is not up to date:" \
+         "run tools/generate_pcm_samples.py" >&2
+    exit 1
+}
+
 # render_wav: build with sanitizers, then compare the FNV-1a 64 of the sample
 # bytes (--hash) with fixed values, and check that bad input fails.
 render_out="$out/render_wav"
@@ -71,8 +80,8 @@ expect_hash() {
         exit 1
     fi
 }
-expect_hash 203eb5f9735cc683 --sound "$example" --hash
-expect_hash e49a1d11070d18af --se 2 --hash
+expect_hash 709ebe076c3b99dc --sound "$example" --hash
+expect_hash 8f70ee71eaf170a2 --se 2 --hash
 
 expect_failure() {
     if "$render_out" "$@" >/dev/null 2>&1; then

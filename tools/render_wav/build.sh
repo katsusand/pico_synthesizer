@@ -15,4 +15,4 @@ cc -std=c11 -Wall -Wextra -Werror -O2 "$@" \
     "$root"/src/synth/*.c \
     "$root/src/input/midi_parser.c" "$root/src/input/midi_synth.c" \
     "$root/src/input/cyd_packet.c" "$root/src/input/cyd_dispatch.c" \
-    -o "$out"
+    -o "$out" -lm

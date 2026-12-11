@@ -316,6 +316,7 @@ audio_i2s_status_t audio_i2s_get_status(void) {
         .dma_interrupt_count = dma_interrupt_count,
         .underrun_count = underrun_count,
         .clipped_frame_count = engine.clipped_frame_count,
+        .limited_block_count = engine.limited_block_count,
         .sample_frames = rendered_sample_frames,
         .pio_clock_hz = actual_pio_clock_hz,
         .active_voice_count = synth_engine_active_voice_count(&engine),

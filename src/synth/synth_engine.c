@@ -18,6 +18,14 @@ static_assert(SYNTH_SAMPLE_RATE_HZ == PCM_SAMPLE_RATE_HZ * 2u,
 #define SYNTH_VARIABLE_PULSE_DEFAULT_HIGH_LENGTH \
     (SYNTH_VARIABLE_PULSE_DEFAULT_DUTY * (SYNTH_WAVETABLE_SIZE / 256u))
 
+static_assert(SYNTH_MASTER_GAIN_Q15 <= 32768u,
+              "The master gain only attenuates (Q1.15, at most 1.0)");
+
+#define SYNTH_LIMITER_UNITY_Q15 32768u
+// The mix times 8 (16-bit scale) and the master gain stay within int32: the
+// mixer's largest sum is far below 2^15 before the scale, 2^18 after it.
+#define SYNTH_MIX_SCALE_SHIFT 12u // x8 with the master gain's Q15 (2^15 / 2^12)
+
 static uint32_t integer_sqrt_u64(uint64_t value) {
     uint64_t result = 0u;
     uint64_t bit = UINT64_C(1) << 62;
@@ -457,6 +465,8 @@ void synth_engine_init(synth_engine_t *engine) {
     }
     engine->percussion_age = 0u;
     engine->clipped_frame_count = 0u;
+    engine->limited_block_count = 0u;
+    engine->limiter_gain_q15 = SYNTH_LIMITER_UNITY_Q15;
     engine->control_counter = 0u;
 }
 
@@ -714,113 +724,176 @@ bool synth_engine_pcm_se_active(const synth_engine_t *engine) {
     return engine->percussion[SYNTH_PCM_SE_VOICE].active;
 }
 
+// The gain for the next block from its peak (the mix at 16-bit scale, both
+// channels) and the previous gain. A block over the threshold takes the gain
+// that brings it exactly to the threshold, at once; otherwise the gain climbs
+// back to unity by 1/2^SYNTH_LIMITER_RELEASE_SHIFT of the way per block. One
+// division per block, and only when the block is over the threshold.
+static uint32_t limiter_next_gain(uint32_t gain_q15, uint32_t peak) {
+    uint32_t release = gain_q15 + ((SYNTH_LIMITER_UNITY_Q15 - gain_q15) >>
+                                   SYNTH_LIMITER_RELEASE_SHIFT);
+    if (SYNTH_LIMITER_UNITY_Q15 - release <
+        (1u << SYNTH_LIMITER_RELEASE_SHIFT)) {
+        release = SYNTH_LIMITER_UNITY_Q15; // the shift would stall just below
+    }
+    if (peak <= (uint32_t)SYNTH_LIMITER_THRESHOLD) {
+        return release;
+    }
+    // peak < 2^20, so the numerator fits in 32 bits (2^15 * 2^15 = 2^30).
+    const uint32_t needed =
+        ((uint32_t)SYNTH_LIMITER_THRESHOLD << 15) / peak;
+    return needed < release ? needed : release;
+}
+
+// Renders in blocks of at most SYNTH_LIMITER_BLOCK_FRAMES frames: the voices
+// are mixed into a block buffer, then the block is scaled by the limiter gain.
 void synth_engine_render(synth_engine_t *engine,
                          uint32_t *frames,
                          size_t frame_count) {
-    for (size_t frame = 0; frame < frame_count; ++frame) {
-        int32_t mix_left = 0;
-        int32_t mix_right = 0;
-        for (unsigned voice_index = 0u;
-             voice_index < SYNTH_VOICE_COUNT;
-             ++voice_index) {
-            synth_voice_t *voice = &engine->voices[voice_index];
-            if (!voice->active) {
-                continue;
-            }
-
-            if (voice->note_off_pending) {
-                voice_apply_note_off(voice);
-                voice->note_off_pending = false;
-                if (!voice->active) {
-                    continue;
-                }
-            }
-
-            int32_t sample;
-            if (voice->se) {
-                sample = render_se_voice_sample(voice);
-            } else {
-                const uint32_t envelope_q15 =
-                    synth_adsr_process(&voice->envelope);
-                if (voice->envelope.stage == SYNTH_ADSR_IDLE) {
-                    voice->active = false;
-                    continue;
-                }
-
-                sample = render_voice_sample(voice);
-                sample = (sample * (int32_t)envelope_q15) >> 15;
-                if (voice->fade_remaining != 0u) {
-                    // Linear fade-in: 1/128 of full scale on the first frame
-                    // up to full scale on the last one.
-                    const int32_t fade_q15 =
-                        (int32_t)(SYNTH_RESUME_FADE_FRAMES + 1u -
-                                  voice->fade_remaining)
-                        << (15u - SYNTH_RESUME_FADE_SHIFT);
-                    sample = (sample * fade_q15) >> 15;
-                    --voice->fade_remaining;
-                }
-            }
-            sample = (sample * (int32_t)voice->velocity_gain_q15) >> 15;
-            sample = (sample * (int32_t)SYNTH_VOICE_MIX_GAIN_Q15) >> 15;
-            mix_left +=
-                (sample * (int32_t)voice->pan_left_gain_q15) >> 15;
-            mix_right +=
-                (sample * (int32_t)voice->pan_right_gain_q15) >> 15;
+    int32_t block_left[SYNTH_LIMITER_BLOCK_FRAMES];
+    int32_t block_right[SYNTH_LIMITER_BLOCK_FRAMES];
+    size_t done = 0u;
+    while (done < frame_count) {
+        size_t block = frame_count - done;
+        if (block > SYNTH_LIMITER_BLOCK_FRAMES) {
+            block = SYNTH_LIMITER_BLOCK_FRAMES;
         }
-
-        for (unsigned voice_index = 0u;
-             voice_index < SYNTH_PERCUSSION_VOICE_COUNT;
-             ++voice_index) {
-            synth_percussion_voice_t *voice = &engine->percussion[voice_index];
-            if (!voice->active) {
-                continue;
-            }
-
-            int32_t sample = render_percussion_sample(voice);
-            sample = (sample * (int32_t)voice->velocity_gain_q15) >> 15;
-            sample = (sample * (int32_t)SYNTH_PERCUSSION_MIX_GAIN_Q15) >> 15;
-            mix_left +=
-                (sample * (int32_t)voice->pan_left_gain_q15) >> 15;
-            mix_right +=
-                (sample * (int32_t)voice->pan_right_gain_q15) >> 15;
-        }
-
-        int32_t output_left = mix_left * 8;
-        int32_t output_right = mix_right * 8;
-        const bool clipped = output_left > INT16_MAX ||
-                             output_left < INT16_MIN ||
-                             output_right > INT16_MAX ||
-                             output_right < INT16_MIN;
-        if (clipped) {
-            ++engine->clipped_frame_count;
-        }
-        if (output_left > INT16_MAX) {
-            output_left = INT16_MAX;
-        } else if (output_left < INT16_MIN) {
-            output_left = INT16_MIN;
-        }
-        if (output_right > INT16_MAX) {
-            output_right = INT16_MAX;
-        } else if (output_right < INT16_MIN) {
-            output_right = INT16_MIN;
-        }
-
-        frames[frame] = ((uint32_t)(uint16_t)(int16_t)output_left << 16) |
-                        (uint32_t)(uint16_t)(int16_t)output_right;
-
-        // Every SYNTH_CONTROL_FRAMES frames, wherever the render calls split
-        // them, the sound effect modulators advance by one step.
-        if (++engine->control_counter >= SYNTH_CONTROL_FRAMES) {
-            engine->control_counter = 0u;
+        uint32_t peak = 0u;
+        for (size_t frame = 0; frame < block; ++frame) {
+            int32_t mix_left = 0;
+            int32_t mix_right = 0;
             for (unsigned voice_index = 0u;
                  voice_index < SYNTH_VOICE_COUNT;
                  ++voice_index) {
                 synth_voice_t *voice = &engine->voices[voice_index];
-                if (voice->active && voice->se) {
-                    se_control_step(voice);
+                if (!voice->active) {
+                    continue;
+                }
+
+                if (voice->note_off_pending) {
+                    voice_apply_note_off(voice);
+                    voice->note_off_pending = false;
+                    if (!voice->active) {
+                        continue;
+                    }
+                }
+
+                int32_t sample;
+                if (voice->se) {
+                    sample = render_se_voice_sample(voice);
+                } else {
+                    const uint32_t envelope_q15 =
+                        synth_adsr_process(&voice->envelope);
+                    if (voice->envelope.stage == SYNTH_ADSR_IDLE) {
+                        voice->active = false;
+                        continue;
+                    }
+
+                    sample = render_voice_sample(voice);
+                    sample = (sample * (int32_t)envelope_q15) >> 15;
+                    if (voice->fade_remaining != 0u) {
+                        // Linear fade-in: 1/128 of full scale on the first
+                        // frame up to full scale on the last one.
+                        const int32_t fade_q15 =
+                            (int32_t)(SYNTH_RESUME_FADE_FRAMES + 1u -
+                                      voice->fade_remaining)
+                            << (15u - SYNTH_RESUME_FADE_SHIFT);
+                        sample = (sample * fade_q15) >> 15;
+                        --voice->fade_remaining;
+                    }
+                }
+                sample = (sample * (int32_t)voice->velocity_gain_q15) >> 15;
+                sample = (sample * (int32_t)SYNTH_VOICE_MIX_GAIN_Q15) >> 15;
+                mix_left +=
+                    (sample * (int32_t)voice->pan_left_gain_q15) >> 15;
+                mix_right +=
+                    (sample * (int32_t)voice->pan_right_gain_q15) >> 15;
+            }
+
+            for (unsigned voice_index = 0u;
+                 voice_index < SYNTH_PERCUSSION_VOICE_COUNT;
+                 ++voice_index) {
+                synth_percussion_voice_t *voice =
+                    &engine->percussion[voice_index];
+                if (!voice->active) {
+                    continue;
+                }
+
+                int32_t sample = render_percussion_sample(voice);
+                sample = (sample * (int32_t)voice->velocity_gain_q15) >> 15;
+                sample =
+                    (sample * (int32_t)SYNTH_PERCUSSION_MIX_GAIN_Q15) >> 15;
+                mix_left +=
+                    (sample * (int32_t)voice->pan_left_gain_q15) >> 15;
+                mix_right +=
+                    (sample * (int32_t)voice->pan_right_gain_q15) >> 15;
+            }
+
+            // 16-bit scale and master gain in one multiply.
+            mix_left =
+                (mix_left * (int32_t)SYNTH_MASTER_GAIN_Q15) >>
+                SYNTH_MIX_SCALE_SHIFT;
+            mix_right =
+                (mix_right * (int32_t)SYNTH_MASTER_GAIN_Q15) >>
+                SYNTH_MIX_SCALE_SHIFT;
+            block_left[frame] = mix_left;
+            block_right[frame] = mix_right;
+            const uint32_t abs_left =
+                (uint32_t)(mix_left < 0 ? -mix_left : mix_left);
+            const uint32_t abs_right =
+                (uint32_t)(mix_right < 0 ? -mix_right : mix_right);
+            peak = abs_left > peak ? abs_left : peak;
+            peak = abs_right > peak ? abs_right : peak;
+
+            // Every SYNTH_CONTROL_FRAMES frames, wherever the render calls
+            // split them, the sound effect modulators advance by one step.
+            if (++engine->control_counter >= SYNTH_CONTROL_FRAMES) {
+                engine->control_counter = 0u;
+                for (unsigned voice_index = 0u;
+                     voice_index < SYNTH_VOICE_COUNT;
+                     ++voice_index) {
+                    synth_voice_t *voice = &engine->voices[voice_index];
+                    if (voice->active && voice->se) {
+                        se_control_step(voice);
+                    }
                 }
             }
         }
+
+        const uint32_t gain =
+            limiter_next_gain(engine->limiter_gain_q15, peak);
+        engine->limiter_gain_q15 = (uint16_t)gain;
+        if (gain < SYNTH_LIMITER_UNITY_Q15) {
+            ++engine->limited_block_count;
+            // Q11 gain: a block sample is below 2^19, so the product is below
+            // 2^30. Rounding the gain down only lowers the output.
+            const int32_t gain_q11 = (int32_t)(gain >> 4);
+            for (size_t frame = 0; frame < block; ++frame) {
+                block_left[frame] = (block_left[frame] * gain_q11) >> 11;
+                block_right[frame] = (block_right[frame] * gain_q11) >> 11;
+            }
+        }
+
+        for (size_t frame = 0; frame < block; ++frame) {
+            int32_t output_left = block_left[frame];
+            int32_t output_right = block_right[frame];
+            // The limiter keeps the block within the 16-bit range; this is
+            // only the last safety (and counts if it ever acts).
+            if (output_left > INT16_MAX || output_left < INT16_MIN ||
+                output_right > INT16_MAX || output_right < INT16_MIN) {
+                ++engine->clipped_frame_count;
+                output_left = output_left > INT16_MAX   ? INT16_MAX
+                              : output_left < INT16_MIN ? INT16_MIN
+                                                        : output_left;
+                output_right = output_right > INT16_MAX   ? INT16_MAX
+                               : output_right < INT16_MIN ? INT16_MIN
+                                                          : output_right;
+            }
+            frames[done + frame] =
+                ((uint32_t)(uint16_t)(int16_t)output_left << 16) |
+                (uint32_t)(uint16_t)(int16_t)output_right;
+        }
+        done += block;
     }
 }
 

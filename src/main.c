@@ -206,7 +206,8 @@ int main(void) {
                    " se=%u se_played=%" PRIu32 " se_dropped=%" PRIu32
                    " se_pcm_skipped=%" PRIu32
                    " underrun=%" PRIu32
-                   " clipped=%" PRIu32 " render_us max=%" PRIu32
+                   " limited=%" PRIu32 " clipped=%" PRIu32
+                   " render_us max=%" PRIu32
                    " avg=%" PRIu32 " budget=%" PRIu32 "\n",
                    midi_status.packets,
                    midi_status.packet_errors,
@@ -222,6 +223,7 @@ int main(void) {
                    midi_status.se_dropped,
                    midi_status.se_pcm_skipped,
                    status.underrun_count,
+                   status.limited_block_count,
                    status.clipped_frame_count,
                    status.render_us_max,
                    status.render_us_avg,

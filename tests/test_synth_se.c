@@ -414,7 +414,7 @@ static void test_demo_effects_hash_without_pcm(void) {
     assert(engine.clipped_frame_count == 0u);
     printf("synth_se demo effects hash (no PCM) %016llx\n",
            (unsigned long long)hash);
-    assert(hash == UINT64_C(0x789de7edd17e9005));
+    assert(hash == UINT64_C(0x43cc8fe3ad3ded42));
 }
 
 // Slots 0..5 with the PCM (the explosion gains its sample; 4 and 5 are new).
@@ -436,7 +436,7 @@ static void test_demo_effects_hash(void) {
     assert(synth.status.se_pcm_skipped == 0u);
     assert(engine.clipped_frame_count == 0u);
     printf("synth_se demo effects hash %016llx\n", (unsigned long long)hash);
-    assert(hash == UINT64_C(0x04c66eda79056f93));
+    assert(hash == UINT64_C(0x6efa870bbb6f3139));
 }
 
 int main(void) {

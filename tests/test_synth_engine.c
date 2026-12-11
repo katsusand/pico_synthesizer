@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "synth_engine.h"
 #include "synth_lpf.h"
@@ -859,7 +860,55 @@ static void test_se_render_is_independent_of_block_size_and_hashed(void) {
     // The effects have all ended (the longest is 9024 + frames) and sounded.
     assert(synth_engine_active_voice_count(&engine) == 0u);
     printf("synth_engine se render hash %016llx\n", (unsigned long long)hash);
-    assert(hash == UINT64_C(0x1ca55123ec47b519));
+    assert(hash == UINT64_C(0xdfbce2c1c4988ca6));
+}
+
+// A quiet mix passes the limiter untouched; a mix over full scale is brought
+// to full scale at once (no sample over the threshold, nothing clamped) and
+// the gain climbs back to unity after the notes end.
+static void test_limiter(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    assert(engine.limiter_gain_q15 == 32768u);
+    uint32_t buffer[BLOCK_FRAMES];
+
+    note_on(&engine, 0u, 60u, 127u, 64u, 0u);
+    for (unsigned block = 0u; block < 50u; ++block) {
+        synth_engine_render(&engine, buffer, BLOCK_FRAMES);
+    }
+    assert(engine.limited_block_count == 0u);
+    assert(engine.limiter_gain_q15 == 32768u);
+
+    // Eight full-velocity unison sines hard right: about 2x full scale.
+    for (uint8_t v = 0u; v < SYNTH_VOICE_COUNT; ++v) {
+        note_on(&engine, v, 60u, 127u, 127u, 0u);
+    }
+    int peak = 0;
+    for (unsigned block = 0u; block < 100u; ++block) {
+        synth_engine_render(&engine, buffer, BLOCK_FRAMES);
+        for (unsigned i = 0u; i < BLOCK_FRAMES; ++i) {
+            const int left = left_of(buffer[i]);
+            const int right = right_of(buffer[i]);
+            peak = abs(right) > peak ? abs(right) : peak;
+            assert(abs(left) <= 32767);
+            assert(abs(right) <= 32767);
+        }
+    }
+    assert(peak > 30000);  // limited to full scale, not turned down to silence
+    assert(engine.limited_block_count > 0u);
+    assert(engine.limiter_gain_q15 < 32768u);
+    assert(engine.clipped_frame_count == 0u);
+
+    for (uint8_t v = 0u; v < SYNTH_VOICE_COUNT; ++v) {
+        synth_engine_note_off(&engine, v);
+    }
+    // After the release time (300 ms) and the gain's own release (about 64 ms
+    // per e-fold) the gain is back at unity.
+    for (unsigned block = 0u; block < 600u; ++block) {
+        synth_engine_render(&engine, buffer, BLOCK_FRAMES);
+    }
+    assert(engine.limiter_gain_q15 == 32768u);
+    assert(engine.clipped_frame_count == 0u);
 }
 
 // Guards against unintended changes of the rendered sound. If a change to the
@@ -891,7 +940,7 @@ static void test_render_regression(void) {
         }
     }
     printf("synth_engine render hash %016llx\n", (unsigned long long)hash);
-    assert(hash == UINT64_C(0x7fbb25cd2306a0b2));
+    assert(hash == UINT64_C(0xeb7fa600177fa78c));
 }
 
 int main(void) {
@@ -917,6 +966,7 @@ int main(void) {
     test_wave_10_variable_duty();
     test_se_voice_ignores_midi_voice_commands();
     test_se_render_is_independent_of_block_size_and_hashed();
+    test_limiter();
     test_render_regression();
     puts("synth_engine tests passed");
     return 0;

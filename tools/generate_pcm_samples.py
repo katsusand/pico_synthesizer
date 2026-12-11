@@ -2,8 +2,8 @@
 """Generate the built-in 16 kHz IMA ADPCM PCM sample table (src/synth/pcm_samples.c).
 
 The table is indexed by pcm_id. Ids 0..7 are the eight drums (ch 10), made
-deterministically and kept byte for byte as they were; the sound effect
-samples follow from id 8. Sound effect presets are also synthesized
+deterministically (normalized by loudness, see TARGET_WINDOW_RMS_DBFS); the
+sound effect samples follow from id 8. Sound effect presets are also synthesized
 deterministically. Recorded sounds can be appended with --wav:
 
     python3 tools/generate_pcm_samples.py \\
@@ -26,7 +26,16 @@ import wave
 
 SAMPLE_RATE = 16000
 INITIAL_STEP_INDEX = 40
-MAX_PEAK = 30000
+# Level plan (docs/game-sound.md, "音量"): every sample is scaled so that its
+# loudest 100 ms window has this RMS, in dBFS of the sample itself. At unity
+# gain the mixer plays a sample as it is, centered (-3 dB per channel), so this
+# lands at about -19 dBFS in the output: the level of a melodic voice at full
+# volume. The peak never goes above MAX_PEAK; a sample that would be over it
+# (a click with little body) is limited by the peak and ends up quieter.
+TARGET_WINDOW_RMS_DBFS = -16.0
+WINDOW_SAMPLES = SAMPLE_RATE // 10
+WINDOW_HOP = SAMPLE_RATE // 100
+MAX_PEAK = 32000
 MAX_TOTAL_BYTES = 64 * 1024
 
 STEP_TABLE = [
@@ -47,9 +56,39 @@ def noise_source(seed):
     return [rng.uniform(-1.0, 1.0) for _ in range(4000)]
 
 
+def upsample_like_mixer(samples):
+    """The 32 kHz signal the mixer makes: each sample, then the mean of it and
+    the next one. This low-passes noise and highs, so loudness is measured on
+    it rather than on the 16 kHz samples."""
+    result = []
+    for i, value in enumerate(samples):
+        result.append(value)
+        following = samples[i + 1] if i + 1 < len(samples) else value
+        result.append((value + following) / 2.0)
+    return result
+
+
+def window_rms(samples):
+    """Largest RMS over 100 ms windows (hop 10 ms) of the 32 kHz signal.
+    Samples past the end count as silence, so a sound shorter than 100 ms is
+    diluted as in the mixer."""
+    wide = upsample_like_mixer(samples)
+    window = 2 * WINDOW_SAMPLES
+    prefix = [0.0]
+    for value in wide:
+        prefix.append(prefix[-1] + value * value)
+    best = 0.0
+    for start in range(0, len(wide), 2 * WINDOW_HOP):
+        end = min(start + window, len(wide))
+        best = max(best, prefix[end] - prefix[start])
+    return math.sqrt(best / window)
+
+
 def normalize(samples):
     peak = max(abs(value) for value in samples) or 1.0
-    scale = MAX_PEAK / peak
+    rms = window_rms(samples) or 1.0
+    target = 32768.0 * 10.0 ** (TARGET_WINDOW_RMS_DBFS / 20.0)
+    scale = min(target / rms, MAX_PEAK / peak)
     return [max(-32768, min(32767, round(value * scale))) for value in samples]
 
 

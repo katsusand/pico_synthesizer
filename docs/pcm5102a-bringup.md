@@ -116,7 +116,7 @@ console response: OK or ERR <reason>
 以後、1秒ごとに状態を1行表示する（項目は[game-sound.md](game-sound.md)の「コンソール」）。
 
 ```text
-status: packets=0 packet_err=0 uart_err=0 rx_overflow=0 voices=0 percussion=0 underrun=0 clipped=0 render_us max=0 avg=0 budget=2000
+status: packets=0 packet_err=0 uart_err=0 rx_overflow=0 voices=0 percussion=0 underrun=0 limited=0 clipped=0 render_us max=0 avg=0 budget=2000
 ```
 
 正常時は`underrun=0`を維持する。
