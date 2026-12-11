@@ -2,6 +2,7 @@
 
 #include <assert.h>
 
+#include "synth_lpf.h"
 #include "synth_pitch.h"
 #include "waveforms.h"
 
@@ -9,6 +10,10 @@ static_assert(SYNTH_WAVETABLE_SIZE == 1024u,
               "The initial renderer requires a 1024-sample wavetable");
 static_assert(SYNTH_SAMPLE_RATE_HZ == PERCUSSION_SAMPLE_RATE_HZ * 2u,
               "The percussion renderer expects a 2x 16 kHz to 32 kHz rate");
+
+// Wave 10 at the default duty, in wavetable entries.
+#define SYNTH_VARIABLE_PULSE_DEFAULT_HIGH_LENGTH \
+    (SYNTH_VARIABLE_PULSE_DEFAULT_DUTY * (SYNTH_WAVETABLE_SIZE / 256u))
 
 static uint32_t integer_sqrt_u64(uint64_t value) {
     uint64_t result = 0u;
@@ -80,9 +85,17 @@ static void envelope_configure(synth_adsr_t *envelope,
     }
 }
 
-static int32_t render_waveform_value(uint8_t waveform, uint32_t index) {
+static int32_t render_waveform_value(uint8_t waveform,
+                                     uint32_t index,
+                                     uint32_t variable_pulse_high_length) {
     if (waveform == 0u) {
         return waveform_sine[index];
+    }
+
+    if (waveform == SYNTH_WAVEFORM_VARIABLE_PULSE) {
+        return index < variable_pulse_high_length
+                   ? (int32_t)SYNTH_PULSE_PEAK_LEVEL
+                   : -(int32_t)SYNTH_PULSE_PEAK_LEVEL;
     }
 
     if (waveform <= 3u) {
@@ -168,9 +181,10 @@ static int16_t render_voice_sample(synth_voice_t *voice) {
     // remains 12-bit, and the intermediate product fits comfortably in int32_t.
     const uint32_t fraction =
         (voice->phase >> (SYNTH_PHASE_FRACTION_BITS - 15u)) & 0x7fffu;
-    const int32_t sample0 = render_waveform_value(voice->waveform, index);
-    const int32_t next_sample =
-        render_waveform_value(voice->waveform, next_index);
+    const int32_t sample0 = render_waveform_value(
+        voice->waveform, index, voice->duty_high_length);
+    const int32_t next_sample = render_waveform_value(
+        voice->waveform, next_index, voice->duty_high_length);
     const int32_t delta = next_sample - sample0;
     const int32_t interpolated = sample0 + ((delta * (int32_t)fraction) >> 15);
 
@@ -222,6 +236,8 @@ static void voice_note_on(synth_voice_t *voice,
         voice->active && voice->envelope.stage != SYNTH_ADSR_IDLE;
     voice->note_off_pending = false;
     voice->fade_remaining = 0u;
+    voice->se = false;
+    voice->duty_high_length = SYNTH_VARIABLE_PULSE_DEFAULT_HIGH_LENGTH;
     if (!was_active) {
         voice->phase = 0u;
         voice->lfsr_state = 1u;
@@ -253,6 +269,155 @@ static void voice_apply_note_off(synth_voice_t *voice) {
     if (voice->envelope.stage == SYNTH_ADSR_IDLE) {
         voice->active = false;
     }
+}
+
+// --- Sound effect voices ------------------------------------------------------
+
+// Vibrato LFO phase per control step for vib_rate = 1 (0.25 Hz):
+// 2^32 * 0.25 Hz * 2 ms = 2^32 / 2000 = 2147483.6.
+#define SE_LFO_PHASE_PER_RATE_UNIT 2147484u
+#define SE_ATTACK_FRAMES_PER_UNIT  (SYNTH_SAMPLE_RATE_HZ / 1000u)      // 1 ms
+#define SE_HOLD_FRAMES_PER_UNIT    (SYNTH_SAMPLE_RATE_HZ * 4u / 1000u) // 4 ms
+#define SE_DECAY_FRAMES_PER_UNIT   (SYNTH_SAMPLE_RATE_HZ * 8u / 1000u) // 8 ms
+// Arpeggio and repeat units are 4 ms, in control steps.
+#define SE_STEPS_PER_4MS           (4u / SYNTH_CONTROL_PERIOD_MS)
+
+static_assert(SYNTH_CONTROL_PERIOD_MS * SYNTH_SAMPLE_RATE_HZ / 1000u ==
+                  SYNTH_CONTROL_FRAMES,
+              "SYNTH_CONTROL_FRAMES must last SYNTH_CONTROL_PERIOD_MS");
+static_assert(4u % SYNTH_CONTROL_PERIOD_MS == 0u,
+              "Arpeggio and repeat units are whole control steps");
+
+static int32_t clamp_i32(int32_t value, int32_t low, int32_t high) {
+    return value < low ? low : (value > high ? high : value);
+}
+
+// Enters the first non-empty envelope stage from `stage` on (attack, hold,
+// decay); DONE if there is none.
+static void se_env_enter(synth_se_voice_t *se, synth_se_env_stage_t stage) {
+    if (stage == SYNTH_SE_ENV_ATTACK) {
+        if (se->attack_frames != 0u) {
+            se->env_stage = SYNTH_SE_ENV_ATTACK;
+            se->env_left = se->attack_frames;
+            se->level_q16_16 = 0u;
+            se->env_step_q16_16 = se->attack_step_q16_16;
+            return;
+        }
+        stage = SYNTH_SE_ENV_HOLD;
+    }
+    if (stage == SYNTH_SE_ENV_HOLD) {
+        if (se->hold_frames != 0u) {
+            se->env_stage = SYNTH_SE_ENV_HOLD;
+            se->env_left = se->hold_frames;
+            se->level_q16_16 = SYNTH_ADSR_LEVEL_MAX_Q16_16;
+            return;
+        }
+        stage = SYNTH_SE_ENV_DECAY;
+    }
+    if (stage == SYNTH_SE_ENV_DECAY && se->decay_frames != 0u) {
+        se->env_stage = SYNTH_SE_ENV_DECAY;
+        se->env_left = se->decay_frames;
+        se->level_q16_16 = SYNTH_ADSR_LEVEL_MAX_Q16_16;
+        se->env_step_q16_16 = se->decay_step_q16_16;
+        return;
+    }
+    se->env_stage = SYNTH_SE_ENV_DONE;
+    se->env_left = 0u;
+    se->level_q16_16 = 0u;
+}
+
+// Returns this frame's envelope level (Q1.15, up to 1 + 255/256 with punch)
+// and advances by one frame. The stage becomes DONE after the last frame.
+static uint32_t se_env_process(synth_se_voice_t *se) {
+    uint32_t level = se->level_q16_16;
+    switch (se->env_stage) {
+        case SYNTH_SE_ENV_ATTACK:
+            se->level_q16_16 = level + se->env_step_q16_16;
+            break;
+        case SYNTH_SE_ENV_HOLD:
+            level += se->punch_q16_16;
+            se->punch_q16_16 = se->punch_q16_16 > se->punch_step_q16_16
+                                   ? se->punch_q16_16 - se->punch_step_q16_16
+                                   : 0u;
+            break;
+        case SYNTH_SE_ENV_DECAY:
+            se->level_q16_16 = level > se->env_step_q16_16
+                                   ? level - se->env_step_q16_16
+                                   : 0u;
+            break;
+        default:
+            return 0u;
+    }
+    if (--se->env_left == 0u) {
+        se_env_enter(se, (synth_se_env_stage_t)(se->env_stage + 1));
+    }
+    return level >> SYNTH_ADSR_FRACTION_BITS;
+}
+
+static void se_update_pitch(synth_voice_t *voice) {
+    const synth_se_voice_t *se = &voice->se_state;
+    int32_t vibrato_q8 = 0;
+    if (se->vib_depth != 0u) {
+        const uint32_t index = se->vib_phase >> (32u - SYNTH_WAVETABLE_BITS);
+        // depth is 1/16 semitone = 16/256; the sine peaks at 2047 (~2^11).
+        vibrato_q8 = ((int32_t)waveform_sine[index] * (int32_t)se->vib_depth *
+                      16) >> 11;
+    }
+    voice->phase_increment = synth_pitch_q8_to_phase_increment(
+        se->pitch_q8 + se->arp_offset_q8 + vibrato_q8);
+}
+
+// One control step (SYNTH_CONTROL_FRAMES frames) of a sound effect voice.
+static void se_control_step(synth_voice_t *voice) {
+    synth_se_voice_t *se = &voice->se_state;
+    if (se->step_count < UINT16_MAX) {
+        ++se->step_count;
+    }
+    if (se->repeat_steps != 0u && ++se->repeat_count >= se->repeat_steps) {
+        // Repeat: pitch, slide and the arpeggio start over.
+        se->pitch_q8 = se->base_pitch_q8;
+        se->slide = se->slide_start;
+        se->arp_offset_q8 = 0;
+        se->step_count = 0u;
+        se->repeat_count = 0u;
+    } else {
+        se->pitch_q8 = clamp_i32(
+            se->pitch_q8 + se->slide * (int32_t)SYNTH_CONTROL_PERIOD_MS,
+            0, 65535);
+        se->slide = clamp_i32(se->slide + se->slide_accel, -32768, 32767);
+    }
+    if (se->arp_steps != 0u && se->step_count == se->arp_steps) {
+        se->arp_offset_q8 = (int32_t)se->arp_step * 256;
+    }
+    se->vib_phase += se->vib_phase_step;
+    se->duty = (uint8_t)clamp_i32((int32_t)se->duty + se->duty_sweep, 1, 255);
+    voice->duty_high_length = (uint16_t)((uint32_t)se->duty *
+                                         (SYNTH_WAVETABLE_SIZE / 256u));
+    if (se->lpf_on) {
+        se->lpf_index = (uint8_t)clamp_i32(
+            (int32_t)se->lpf_index + se->lpf_sweep, 1, 255);
+        se->lpf_k_q15 = synth_lpf_k_q15[se->lpf_index];
+    }
+    se_update_pitch(voice);
+}
+
+// One frame of a sound effect voice. The voice ends (becomes inactive) right
+// after the frame that is the last of its envelope.
+static int32_t render_se_voice_sample(synth_voice_t *voice) {
+    synth_se_voice_t *se = &voice->se_state;
+    const uint32_t level_q15 = se_env_process(se);
+    int32_t sample = render_voice_sample(voice);
+    if (se->lpf_on) {
+        se->lpf_y += ((sample - se->lpf_y) * (int32_t)se->lpf_k_q15) >> 15;
+        sample = se->lpf_y;
+    }
+    // level_q15 is at most 65407 (punch), so |sample| * level stays well
+    // inside int32 for the 12-bit waveforms.
+    sample = (sample * (int32_t)level_q15) >> 15;
+    if (se->env_stage == SYNTH_SE_ENV_DONE) {
+        voice->active = false;
+    }
+    return sample;
 }
 
 static int find_percussion_voice(const synth_engine_t *engine) {
@@ -309,6 +474,7 @@ void synth_engine_init(synth_engine_t *engine) {
         voice->noise_state = 0x9e3779b9u * (voice_index + 1u);
         voice->lfsr_state = 1u;
         voice->gain_q15 = SYNTH_ADSR_LEVEL_MAX_Q15;
+        voice->duty_high_length = SYNTH_VARIABLE_PULSE_DEFAULT_HIGH_LENGTH;
         envelope_init(&voice->envelope);
     }
     for (unsigned voice_index = 0u;
@@ -318,6 +484,7 @@ void synth_engine_init(synth_engine_t *engine) {
     }
     engine->percussion_age = 0u;
     engine->clipped_frame_count = 0u;
+    engine->control_counter = 0u;
 }
 
 void synth_engine_note_on_patch(synth_engine_t *engine,
@@ -353,6 +520,8 @@ void synth_engine_resume_patch(synth_engine_t *engine,
     }
     synth_voice_t *voice = &engine->voices[voice_index];
     voice->note_off_pending = false;
+    voice->se = false;
+    voice->duty_high_length = SYNTH_VARIABLE_PULSE_DEFAULT_HIGH_LENGTH;
     voice->phase = 0u;
     voice->lfsr_state = 1u;
     voice->envelope = *envelope_state;
@@ -376,9 +545,93 @@ void synth_engine_voice_cut(synth_engine_t *engine, uint8_t voice_index) {
     synth_voice_t *voice = &engine->voices[voice_index];
     voice->note_off_pending = false;
     voice->active = false;
+    voice->se = false;
     voice->fade_remaining = 0u;
     voice->envelope.level_q16_16 = 0u;
     voice->envelope.stage = SYNTH_ADSR_IDLE;
+}
+
+void synth_engine_se_start(synth_engine_t *engine,
+                           uint8_t voice_index,
+                           const synth_se_layer_t *layer,
+                           int16_t pitch_offset_q8,
+                           uint16_t gain_q15,
+                           uint8_t pan) {
+    if (voice_index >= SYNTH_VOICE_COUNT || layer == NULL) {
+        return;
+    }
+    if (pan > 127u) {
+        pan = 127u;
+    }
+    synth_voice_t *voice = &engine->voices[voice_index];
+    synth_se_voice_t *se = &voice->se_state;
+    *se = (synth_se_voice_t){0};
+
+    voice->note_off_pending = false;
+    voice->fade_remaining = 0u;
+    voice->se = true;
+    voice->phase = 0u;
+    voice->lfsr_state = 1u;
+    voice->envelope.level_q16_16 = 0u;
+    voice->envelope.stage = SYNTH_ADSR_IDLE;
+    voice->velocity = 127u;
+    voice->gain_q15 = gain_q15;
+    voice->velocity_gain_q15 =
+        gain_q15 > SYNTH_ADSR_LEVEL_MAX_Q15 ? SYNTH_ADSR_LEVEL_MAX_Q15
+                                            : gain_q15;
+    voice->pan_left_gain_q15 = pan_gain_q15(127u - pan);
+    voice->pan_right_gain_q15 = pan_gain_q15(pan);
+    voice->waveform = layer->wave < SYNTH_WAVEFORM_COUNT ? layer->wave : 0u;
+    voice->pitch_bend = SYNTH_MIDI_PITCH_BEND_CENTER;
+    voice->bend_range_semitones = SYNTH_DEFAULT_PITCH_BEND_RANGE_SEMITONES;
+
+    se->base_pitch_q8 =
+        clamp_i32((int32_t)layer->pitch + pitch_offset_q8, 0, 65535);
+    se->pitch_q8 = se->base_pitch_q8;
+    se->slide_start = layer->slide;
+    se->slide = layer->slide;
+    se->slide_accel = layer->slide_accel;
+    se->arp_step = layer->arp_step;
+    se->arp_steps = (uint16_t)(layer->arp_time * SE_STEPS_PER_4MS);
+    se->repeat_steps = (uint16_t)(layer->repeat * SE_STEPS_PER_4MS);
+    se->vib_depth = layer->vib_depth;
+    se->vib_phase_step = (uint32_t)layer->vib_rate * SE_LFO_PHASE_PER_RATE_UNIT;
+    se->duty = layer->duty;
+    se->duty_sweep = layer->duty_sweep;
+    voice->duty_high_length =
+        (uint16_t)((uint32_t)layer->duty * (SYNTH_WAVETABLE_SIZE / 256u));
+    se->lpf_on = layer->lpf != 0u;
+    se->lpf_index = layer->lpf;
+    se->lpf_sweep = layer->lpf_sweep;
+    se->lpf_k_q15 = synth_lpf_k_q15[layer->lpf];
+
+    se->attack_frames = (uint32_t)layer->attack * SE_ATTACK_FRAMES_PER_UNIT;
+    se->hold_frames = (uint32_t)layer->hold * SE_HOLD_FRAMES_PER_UNIT;
+    se->decay_frames = (uint32_t)layer->decay * SE_DECAY_FRAMES_PER_UNIT;
+    // Punch: extra level of punch/256 of full scale, Q16.16.
+    se->punch_q16_16 = se->hold_frames == 0u
+                           ? 0u
+                           : ((uint32_t)layer->punch *
+                              SYNTH_ADSR_LEVEL_MAX_Q15 / 256u)
+                                 << SYNTH_ADSR_FRACTION_BITS;
+    // Steps are computed here, once, so that stage changes in the render path
+    // need no division.
+    se->attack_step_q16_16 = se->attack_frames == 0u
+        ? 0u : SYNTH_ADSR_LEVEL_MAX_Q16_16 / se->attack_frames;
+    se->decay_step_q16_16 = se->decay_frames == 0u
+        ? 0u : SYNTH_ADSR_LEVEL_MAX_Q16_16 / se->decay_frames;
+    se->punch_step_q16_16 = se->hold_frames == 0u
+        ? 0u : se->punch_q16_16 / se->hold_frames;
+    se_env_enter(se, SYNTH_SE_ENV_ATTACK);
+
+    se_update_pitch(voice);
+    voice->active = se->env_stage != SYNTH_SE_ENV_DONE;
+}
+
+bool synth_engine_voice_active(const synth_engine_t *engine,
+                               uint8_t voice_index) {
+    return voice_index < SYNTH_VOICE_COUNT &&
+           engine->voices[voice_index].active;
 }
 
 void synth_engine_set_voice_gain(synth_engine_t *engine,
@@ -388,6 +641,9 @@ void synth_engine_set_voice_gain(synth_engine_t *engine,
         return;
     }
     synth_voice_t *voice = &engine->voices[voice_index];
+    if (voice->se) {
+        return; // a sound effect keeps the gain it started with
+    }
     voice->gain_q15 = gain_q15;
     voice->velocity_gain_q15 = voice_gain_q15(voice->velocity, gain_q15);
 }
@@ -397,7 +653,7 @@ void synth_engine_note_off(synth_engine_t *engine, uint8_t voice_index) {
         return;
     }
     synth_voice_t *voice = &engine->voices[voice_index];
-    if (voice->active) {
+    if (voice->active && !voice->se) {
         // Defer the actual release until the renderer sees it. A Note On
         // before that cancels the pending gate-off. The delay is at most one
         // render call (one 64-frame DMA block, 2 ms at 32 kHz, on the device).
@@ -412,6 +668,9 @@ void synth_engine_set_pitch_bend(synth_engine_t *engine,
     if (voice_index >= SYNTH_VOICE_COUNT) {
         return;
     }
+    if (engine->voices[voice_index].se) {
+        return; // a sound effect owns its pitch
+    }
     voice_set_pitch_bend(&engine->voices[voice_index],
                          pitch_bend,
                          bend_range_semitones);
@@ -421,6 +680,9 @@ void synth_engine_all_notes_off(synth_engine_t *engine) {
     for (unsigned voice_index = 0u;
          voice_index < SYNTH_VOICE_COUNT;
          ++voice_index) {
+        if (engine->voices[voice_index].se) {
+            continue; // sound effects end by themselves
+        }
         engine->voices[voice_index].note_off_pending = false;
         voice_apply_note_off(&engine->voices[voice_index]);
     }
@@ -479,23 +741,29 @@ void synth_engine_render(synth_engine_t *engine,
                 }
             }
 
-            const uint32_t envelope_q15 = synth_adsr_process(&voice->envelope);
-            if (voice->envelope.stage == SYNTH_ADSR_IDLE) {
-                voice->active = false;
-                continue;
-            }
+            int32_t sample;
+            if (voice->se) {
+                sample = render_se_voice_sample(voice);
+            } else {
+                const uint32_t envelope_q15 =
+                    synth_adsr_process(&voice->envelope);
+                if (voice->envelope.stage == SYNTH_ADSR_IDLE) {
+                    voice->active = false;
+                    continue;
+                }
 
-            int32_t sample = render_voice_sample(voice);
-            sample = (sample * (int32_t)envelope_q15) >> 15;
-            if (voice->fade_remaining != 0u) {
-                // Linear fade-in: 1/128 of full scale on the first frame up
-                // to full scale on the last one.
-                const int32_t fade_q15 =
-                    (int32_t)(SYNTH_RESUME_FADE_FRAMES + 1u -
-                              voice->fade_remaining)
-                    << (15u - SYNTH_RESUME_FADE_SHIFT);
-                sample = (sample * fade_q15) >> 15;
-                --voice->fade_remaining;
+                sample = render_voice_sample(voice);
+                sample = (sample * (int32_t)envelope_q15) >> 15;
+                if (voice->fade_remaining != 0u) {
+                    // Linear fade-in: 1/128 of full scale on the first frame
+                    // up to full scale on the last one.
+                    const int32_t fade_q15 =
+                        (int32_t)(SYNTH_RESUME_FADE_FRAMES + 1u -
+                                  voice->fade_remaining)
+                        << (15u - SYNTH_RESUME_FADE_SHIFT);
+                    sample = (sample * fade_q15) >> 15;
+                    --voice->fade_remaining;
+                }
             }
             sample = (sample * (int32_t)voice->velocity_gain_q15) >> 15;
             sample = (sample * (int32_t)SYNTH_VOICE_MIX_GAIN_Q15) >> 15;
@@ -544,6 +812,20 @@ void synth_engine_render(synth_engine_t *engine,
 
         frames[frame] = ((uint32_t)(uint16_t)(int16_t)output_left << 16) |
                         (uint32_t)(uint16_t)(int16_t)output_right;
+
+        // Every SYNTH_CONTROL_FRAMES frames, wherever the render calls split
+        // them, the sound effect modulators advance by one step.
+        if (++engine->control_counter >= SYNTH_CONTROL_FRAMES) {
+            engine->control_counter = 0u;
+            for (unsigned voice_index = 0u;
+                 voice_index < SYNTH_VOICE_COUNT;
+                 ++voice_index) {
+                synth_voice_t *voice = &engine->voices[voice_index];
+                if (voice->active && voice->se) {
+                    se_control_step(voice);
+                }
+            }
+        }
     }
 }
 

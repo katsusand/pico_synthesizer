@@ -26,6 +26,7 @@
 
 #define CYD_PACKET_CMD_MIDI 0x70u  // + MIDI bytes
 #define CYD_PACKET_CMD_RESET 0x71u // all sound off, back to power-on state
+#define CYD_PACKET_CMD_SE_DEFINE 0x72u // + slot, offset, bytes (SE definition)
 
 typedef enum {
     CYD_PACKET_NONE = 0,  // nothing complete yet

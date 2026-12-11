@@ -46,8 +46,10 @@ add_executable(pico_synthesizer
         src/synth/percussion_samples.c
         src/synth/synth_adsr.c
         src/synth/synth_engine.c
+        src/synth/synth_lpf.c
         src/synth/synth_patches.c
         src/synth/synth_pitch.c
+        src/synth/synth_se.c
         src/synth/waveforms.c
 )
 

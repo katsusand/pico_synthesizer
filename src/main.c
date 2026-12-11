@@ -18,7 +18,6 @@
 //                        default 100)
 //   RESET                same as packet command 71
 #define CONSOLE_LINE_MAX 127u
-#define SE_SLOT_COUNT 64u
 #define SE_DEFAULT_VELOCITY 100u
 #define STATUS_PERIOD_MS 1000
 
@@ -73,14 +72,17 @@ static void console_cmd_pkt(char *arguments) {
 
 static void console_cmd_se(char *arguments) {
     if (arguments == NULL) {
-        printf("ERR slot must be 0..%u\n", (unsigned int)(SE_SLOT_COUNT - 1u));
+        printf("ERR slot must be 0..%u\n",
+               (unsigned int)(SYNTH_SE_SLOT_COUNT - 1u));
         return;
     }
     uint32_t slot;
     uint32_t velocity = SE_DEFAULT_VELOCITY;
     char *token = strtok(arguments, " \t");
-    if (token == NULL || !parse_number(token, 10, SE_SLOT_COUNT - 1u, &slot)) {
-        printf("ERR slot must be 0..%u\n", (unsigned int)(SE_SLOT_COUNT - 1u));
+    if (token == NULL ||
+        !parse_number(token, 10, SYNTH_SE_SLOT_COUNT - 1u, &slot)) {
+        printf("ERR slot must be 0..%u\n",
+               (unsigned int)(SYNTH_SE_SLOT_COUNT - 1u));
         return;
     }
     token = strtok(NULL, " \t");
@@ -199,6 +201,7 @@ int main(void) {
             printf("status: packets=%" PRIu32 " packet_err=%" PRIu32
                    " uart_err=%" PRIu32 " rx_overflow=%" PRIu32
                    " voices=%u percussion=%u notes=%u logical=%u stolen=%u"
+                   " se=%u se_played=%" PRIu32 " se_dropped=%" PRIu32
                    " underrun=%" PRIu32
                    " clipped=%" PRIu32 " render_us max=%" PRIu32
                    " avg=%" PRIu32 " budget=%" PRIu32 "\n",
@@ -211,6 +214,9 @@ int main(void) {
                    midi_status.active_note_count,
                    midi_status.logical_note_count,
                    midi_status.stolen_note_count,
+                   midi_status.active_se_count,
+                   midi_status.se_played,
+                   midi_status.se_dropped,
                    status.underrun_count,
                    status.clipped_frame_count,
                    status.render_us_max,

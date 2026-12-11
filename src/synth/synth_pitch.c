@@ -76,3 +76,20 @@ uint32_t synth_midi_note_to_phase_increment_bent(uint8_t midi_note,
           0x8000u) >> 16u);
     return (uint32_t)interpolated;
 }
+
+uint32_t synth_pitch_q8_to_phase_increment(int32_t pitch_q8) {
+    const int32_t max_q8 = (int32_t)((SYNTH_MIDI_NOTE_COUNT - 1u) << 8);
+    if (pitch_q8 < 0) {
+        pitch_q8 = 0;
+    } else if (pitch_q8 > max_q8) {
+        pitch_q8 = max_q8;
+    }
+    const uint32_t note = (uint32_t)pitch_q8 >> 8;
+    const uint32_t fraction = (uint32_t)pitch_q8 & 0xffu;
+    const uint32_t lower = midi_phase_increments[note];
+    if (note + 1u >= SYNTH_MIDI_NOTE_COUNT) {
+        return lower;
+    }
+    const uint32_t upper = midi_phase_increments[note + 1u];
+    return lower + (uint32_t)(((uint64_t)(upper - lower) * fraction) >> 8);
+}

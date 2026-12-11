@@ -48,6 +48,13 @@ static void refresh_status(midi_synth_t *synth) {
             ++stolen;
         }
     }
+    uint8_t sound_effects = 0u;
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+        if (synth->se[i].used) {
+            ++sound_effects;
+        }
+    }
+    synth->status.active_se_count = sound_effects;
     synth->status.active_note_count = held;
     synth->status.logical_note_count = logical;
     synth->status.stolen_note_count = stolen;
@@ -283,12 +290,267 @@ static void handle_note_off_for(midi_synth_t *synth,
     refresh_status(synth);
 }
 
+// --- Sound effects ------------------------------------------------------------
+// A sound effect (ch 16 Note On, or ch 15 with a Program Change slot) takes
+// one voice per layer from midi_synth_reserve_voice(), at most
+// MIDI_SYNTH_SE_MAX_VOICES in total. The engine runs the layer's modulators;
+// midi_synth_advance() starts a delayed layer 2 and gives voices back when
+// their envelopes have ended.
+
+static unsigned se_voice_count(const midi_synth_se_t *se) {
+    unsigned count = 0u;
+    for (unsigned i = 0u; i < SYNTH_SE_LAYER_COUNT; ++i) {
+        if (se->layers[i].voice >= 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static unsigned se_voices_in_use(const midi_synth_t *synth) {
+    unsigned count = 0u;
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+        if (synth->se[i].used) {
+            count += se_voice_count(&synth->se[i]);
+        }
+    }
+    return count;
+}
+
+// Gain = channel volume x expression x velocity x header volume x layer
+// volume, each as a fraction of its maximum (Q15). Computed once at the start.
+static uint16_t se_gain_q15(uint16_t channel_gain_q15,
+                            uint8_t velocity,
+                            uint8_t header_volume,
+                            uint8_t layer_volume) {
+    uint32_t gain = channel_gain_q15;
+    gain = (gain * velocity + 63u) / 127u;
+    gain = (gain * header_volume + 127u) / 255u;
+    gain = (gain * layer_volume + 127u) / 255u;
+    return (uint16_t)gain;
+}
+
+static void se_start_layer(midi_synth_t *synth,
+                           const midi_synth_se_t *se,
+                           const midi_synth_se_layer_t *entry) {
+    synth->output.se_start(synth->output.context,
+                           (uint8_t)entry->voice,
+                           &entry->layer,
+                           se->pitch_offset_q8,
+                           entry->gain_q15,
+                           64u);
+}
+
+// Stops a sound effect at once. Its voices go into pool (still reserved, for
+// the caller to reuse) or, with pool NULL, back to the BGM.
+static void se_stop(midi_synth_t *synth,
+                    midi_synth_se_t *se,
+                    uint8_t *pool,
+                    unsigned *pool_count) {
+    for (unsigned i = 0u; i < SYNTH_SE_LAYER_COUNT; ++i) {
+        midi_synth_se_layer_t *entry = &se->layers[i];
+        if (entry->voice < 0) {
+            continue;
+        }
+        const uint8_t voice = (uint8_t)entry->voice;
+        entry->voice = -1;
+        if (!entry->pending) {
+            synth->output.voice_cut(synth->output.context, voice);
+        }
+        if (pool != NULL) {
+            pool[(*pool_count)++] = voice;
+        } else {
+            midi_synth_release_voice(synth, voice);
+        }
+    }
+    se->used = false;
+}
+
+// The sound effect to take over: the lowest priority among those not above
+// `priority`, the oldest on a tie. Returns -1 if there is none.
+static int se_find_victim(const midi_synth_t *synth, uint8_t priority) {
+    int selected = -1;
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+        const midi_synth_se_t *se = &synth->se[i];
+        if (!se->used || se->priority > priority) {
+            continue;
+        }
+        if (selected < 0 || se->priority < synth->se[selected].priority ||
+            (se->priority == synth->se[selected].priority &&
+             se->age < synth->se[selected].age)) {
+            selected = (int)i;
+        }
+    }
+    return selected;
+}
+
+static void se_play(midi_synth_t *synth,
+                    uint8_t slot,
+                    int16_t pitch_offset_q8,
+                    uint8_t velocity,
+                    uint8_t channel) {
+    synth_se_def_t def;
+    if (!synth_se_decode(&synth->se_bank, slot, &def)) {
+        return; // undefined slot
+    }
+    uint8_t used_layers[SYNTH_SE_LAYER_COUNT];
+    unsigned needed = 0u;
+    if ((def.flags & SYNTH_SE_FLAG_LAYER1) != 0u) {
+        used_layers[needed++] = 0u;
+    }
+    if ((def.flags & SYNTH_SE_FLAG_LAYER2) != 0u) {
+        used_layers[needed++] = 1u;
+    }
+    // TODO(stage 3): when (def.flags & SYNTH_SE_FLAG_PCM) is set, start the
+    // sample pcm_id at pcm_volume on the dedicated PCM voice here.
+    if (needed == 0u) {
+        return;
+    }
+
+    // The same slot again: the old sound stops, its voices carry over.
+    uint8_t pool[SYNTH_SE_LAYER_COUNT];
+    unsigned pool_count = 0u;
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+        if (synth->se[i].used && synth->se[i].slot == slot) {
+            se_stop(synth, &synth->se[i], pool, &pool_count);
+        }
+    }
+
+    // Free voices, then voices of yieldable BGM notes; if still short, take
+    // over a sound effect that is not stronger (its whole instance).
+    uint8_t voices[SYNTH_SE_LAYER_COUNT];
+    unsigned got = 0u;
+    unsigned in_use = se_voices_in_use(synth);
+    for (;;) {
+        while (got < needed && pool_count > 0u) {
+            voices[got++] = pool[--pool_count];
+        }
+        while (got < needed && in_use + got < MIDI_SYNTH_SE_MAX_VOICES) {
+            const int voice = midi_synth_reserve_voice(synth);
+            if (voice < 0) {
+                break;
+            }
+            voices[got++] = (uint8_t)voice;
+        }
+        if (got >= needed) {
+            break;
+        }
+        const int victim = se_find_victim(synth, def.priority);
+        if (victim < 0) {
+            break;
+        }
+        in_use -= se_voice_count(&synth->se[victim]);
+        se_stop(synth, &synth->se[victim], pool, &pool_count);
+    }
+    while (pool_count > 0u) {
+        midi_synth_release_voice(synth, pool[--pool_count]);
+    }
+
+    midi_synth_se_t *se = NULL;
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES && got > 0u; ++i) {
+        if (!synth->se[i].used) {
+            se = &synth->se[i];
+            break;
+        }
+    }
+    if (se == NULL) {
+        // No voice (or, impossibly, no free instance).
+        while (got > 0u) {
+            midi_synth_release_voice(synth, voices[--got]);
+        }
+        ++synth->status.se_dropped;
+        refresh_status(synth);
+        return;
+    }
+
+    // With fewer voices than layers only the first layers play (layer 1 first).
+    *se = (midi_synth_se_t){
+        .used = true,
+        .slot = slot,
+        .priority = def.priority,
+        .age = ++synth->se_age,
+        .pitch_offset_q8 = pitch_offset_q8,
+    };
+    for (unsigned i = 0u; i < SYNTH_SE_LAYER_COUNT; ++i) {
+        se->layers[i].voice = -1;
+    }
+    const uint16_t channel_gain = channel_gain_q15(synth, channel);
+    for (unsigned k = 0u; k < got; ++k) {
+        const unsigned layer_index = used_layers[k];
+        midi_synth_se_layer_t *entry = &se->layers[k];
+        entry->voice = (int8_t)voices[k];
+        entry->layer = def.layers[layer_index];
+        entry->gain_q15 = se_gain_q15(channel_gain, velocity, def.volume,
+                                      entry->layer.volume);
+        entry->delay_frames =
+            layer_index == 1u
+                ? (uint32_t)def.layer2_delay * SYNTH_CONTROL_FRAMES
+                : 0u;
+        entry->pending = entry->delay_frames != 0u;
+        if (!entry->pending) {
+            se_start_layer(synth, se, entry);
+        }
+    }
+    ++synth->status.se_played;
+    refresh_status(synth);
+}
+
+// Called from midi_synth_advance(): starts layers whose delay has passed and
+// gives back the voices of layers that have ended.
+static void se_service(midi_synth_t *synth, uint32_t frames) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+        midi_synth_se_t *se = &synth->se[i];
+        if (!se->used) {
+            continue;
+        }
+        for (unsigned k = 0u; k < SYNTH_SE_LAYER_COUNT; ++k) {
+            midi_synth_se_layer_t *entry = &se->layers[k];
+            if (entry->voice < 0) {
+                continue;
+            }
+            if (entry->pending) {
+                if (frames >= entry->delay_frames) {
+                    entry->pending = false;
+                    entry->delay_frames = 0u;
+                    se_start_layer(synth, se, entry);
+                } else {
+                    entry->delay_frames -= frames;
+                }
+            } else if (!synth->output.voice_active(synth->output.context,
+                                                   (uint8_t)entry->voice)) {
+                const uint8_t voice = (uint8_t)entry->voice;
+                entry->voice = -1;
+                midi_synth_release_voice(synth, voice);
+            }
+        }
+        if (se_voice_count(se) == 0u) {
+            se->used = false;
+        }
+    }
+}
+
 static void handle_note_on(midi_synth_t *synth,
                            uint8_t channel,
                            uint8_t note_number,
                            uint8_t velocity) {
-    if (channel == MIDI_SE_PITCHED_CHANNEL || channel == MIDI_SE_CHANNEL) {
-        // Sound effects are not implemented yet; do not play them as notes.
+    if (channel == MIDI_SE_CHANNEL) {
+        // ch 16: note = slot, velocity = volume (0 would be a Note Off,
+        // which is ignored).
+        if (velocity != 0u) {
+            se_play(synth, note_number, 0, velocity, channel);
+        }
+        return;
+    }
+    if (channel == MIDI_SE_PITCHED_CHANNEL) {
+        // ch 15: the channel's Program Change selects the slot; the note
+        // shifts the pitch by (note - 60) semitones.
+        if (velocity != 0u) {
+            se_play(synth,
+                    synth->channel_program[channel],
+                    (int16_t)(((int)note_number - 60) * 256),
+                    velocity,
+                    channel);
+        }
         return;
     }
     if (channel == MIDI_PERCUSSION_CHANNEL) {
@@ -442,7 +704,30 @@ void midi_synth_init(midi_synth_t *synth, const midi_synth_output_t *output) {
         synth->notes[i].voice = -1;
     }
     synth->output = *output;
+    synth_se_bank_init(&synth->se_bank);
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+        for (unsigned k = 0u; k < SYNTH_SE_LAYER_COUNT; ++k) {
+            synth->se[i].layers[k].voice = -1;
+        }
+    }
     reset_channels(synth);
+}
+
+bool midi_synth_se_define(midi_synth_t *synth,
+                          uint8_t slot,
+                          uint8_t offset,
+                          const uint8_t *data,
+                          uint8_t length) {
+    return synth_se_bank_write(&synth->se_bank, slot, offset, data, length);
+}
+
+void midi_synth_se_stop_all(midi_synth_t *synth) {
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+        if (synth->se[i].used) {
+            se_stop(synth, &synth->se[i], NULL, NULL);
+        }
+    }
+    refresh_status(synth);
 }
 
 bool midi_synth_dispatch(midi_synth_t *synth, const midi_message_t *message) {
@@ -481,9 +766,13 @@ bool midi_synth_dispatch(midi_synth_t *synth, const midi_message_t *message) {
 }
 
 void midi_synth_reset(midi_synth_t *synth) {
+    // Notes first: the sound effects' voices then have no stolen note to
+    // bring back.
     midi_synth_all_notes_off(synth);
+    midi_synth_se_stop_all(synth);
     reset_channels(synth);
     synth->voice_age = 0u;
+    synth->se_age = 0u;
 }
 
 void midi_synth_all_notes_off(midi_synth_t *synth) {
@@ -512,6 +801,7 @@ void midi_synth_advance(midi_synth_t *synth, uint32_t frames) {
             remove_note(synth, i);
         }
     }
+    se_service(synth, frames);
     fill_free_voices(synth);
     refresh_status(synth);
 }

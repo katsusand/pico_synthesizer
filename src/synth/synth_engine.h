@@ -15,6 +15,7 @@
 #include "percussion_samples.h"
 #include "synth_adsr.h"
 #include "synth_config.h"
+#include "synth_se.h"
 
 // A sound for one voice: waveform and ADSR. MIDI programs map to patches
 // (synth_patches.h).
@@ -25,6 +26,54 @@ typedef struct {
     uint16_t sustain_q15;
     uint16_t release_ms;
 } synth_patch_t;
+
+typedef enum {
+    SYNTH_SE_ENV_ATTACK,
+    SYNTH_SE_ENV_HOLD,
+    SYNTH_SE_ENV_DECAY,
+    SYNTH_SE_ENV_DONE,
+} synth_se_env_stage_t;
+
+// State of a sound effect layer on a voice. The modulators advance every
+// SYNTH_CONTROL_FRAMES frames (a "control step"); the envelope advances per
+// frame. Fixed-point units are documented in docs/game-sound.md section 5.
+typedef struct {
+    // Copied from the layer at start
+    int32_t base_pitch_q8;      // pitch + offset, 1/256 semitone
+    int16_t slide_start;        // 1/256 semitone per ms
+    int8_t slide_accel;
+    int8_t arp_step;
+    int8_t duty_sweep;
+    int8_t lpf_sweep;
+    uint8_t vib_depth;
+    uint32_t vib_phase_step;    // LFO phase added per control step
+    uint16_t arp_steps;         // control steps until the arpeggio jump (0 = off)
+    uint16_t repeat_steps;      // control steps between resets (0 = off)
+    // Modulator state
+    int32_t pitch_q8;
+    int32_t slide;              // 1/256 semitone per ms, widened
+    int32_t arp_offset_q8;
+    uint32_t vib_phase;
+    uint16_t step_count;        // control steps since start or the last repeat
+    uint16_t repeat_count;
+    uint8_t duty;
+    uint8_t lpf_index;
+    bool lpf_on;
+    uint16_t lpf_k_q15;
+    int32_t lpf_y;
+    // Envelope (attack - hold - decay)
+    synth_se_env_stage_t env_stage;
+    uint32_t attack_frames;     // stage lengths in frames
+    uint32_t hold_frames;
+    uint32_t decay_frames;
+    uint32_t attack_step_q16_16; // level added per frame (computed at start,
+    uint32_t decay_step_q16_16;  // so that the render path has no division)
+    uint32_t punch_step_q16_16;  // punch removed per frame of the hold
+    uint32_t env_left;          // frames left in the stage
+    uint32_t level_q16_16;
+    uint32_t env_step_q16_16;   // step of the current stage (attack or decay)
+    uint32_t punch_q16_16;      // extra level during hold, falls to 0
+} synth_se_voice_t;
 
 typedef struct {
     uint32_t phase;
@@ -42,6 +91,9 @@ typedef struct {
     uint8_t velocity;
     uint16_t gain_q15;     // channel volume x expression (MIDI)
     uint8_t fade_remaining; // frames left of the resume fade-in (0 = none)
+    uint16_t duty_high_length; // wave 10: wavetable entries at the high level
+    bool se;               // sound effect voice (own AHD envelope)
+    synth_se_voice_t se_state;
     bool note_off_pending;
     bool active;
 } synth_voice_t;
@@ -64,6 +116,7 @@ typedef struct {
     synth_percussion_voice_t percussion[SYNTH_PERCUSSION_VOICE_COUNT];
     uint32_t percussion_age;
     uint32_t clipped_frame_count;
+    uint32_t control_counter; // frames since the last control step
 } synth_engine_t;
 
 void synth_engine_init(synth_engine_t *engine);
@@ -96,6 +149,23 @@ void synth_engine_resume_patch(synth_engine_t *engine,
                                int16_t pitch_bend,
                                uint8_t bend_range_semitones,
                                const synth_adsr_t *envelope_state);
+
+// Starts a sound effect layer on a voice (replacing whatever it played). The
+// voice uses the layer's own attack-hold-decay envelope instead of ADSR, is
+// not touched by Note Off, and becomes inactive when the envelope has ended.
+// pitch_offset_q8 is added to layer->pitch (1/256 semitone); gain_q15 is the
+// final volume (header x layer x velocity x channel, Q1.15); pan is 0..127.
+// The layer is copied, so the caller may change its definition afterwards.
+void synth_engine_se_start(synth_engine_t *engine,
+                           uint8_t voice_index,
+                           const synth_se_layer_t *layer,
+                           int16_t pitch_offset_q8,
+                           uint16_t gain_q15,
+                           uint8_t pan);
+
+// True while the voice sounds (a finished sound effect voice is inactive).
+bool synth_engine_voice_active(const synth_engine_t *engine,
+                               uint8_t voice_index);
 
 // Stops a voice at once, without a release (a sound effect takes the voice
 // next). Clicks if the voice is loud; use synth_engine_note_off() otherwise.

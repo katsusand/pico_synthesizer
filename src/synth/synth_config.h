@@ -21,7 +21,12 @@
 // 6 falling saw, 7 white noise, 8 PSG noise (15-bit LFSR, long period),
 // 9 PSG noise (short period, metallic). PSG noise is clocked at 16x the note
 // frequency, so the note number sets its colour.
-#define SYNTH_WAVEFORM_COUNT        10u
+// 10 pulse with a variable duty (sound effects set it per voice; a melodic
+// patch uses SYNTH_VARIABLE_PULSE_DEFAULT_DUTY).
+#define SYNTH_WAVEFORM_COUNT        11u
+#define SYNTH_WAVEFORM_VARIABLE_PULSE 10u
+// Duty of wave 10 as a fraction of the period, in 1/256 (128 = 50%).
+#define SYNTH_VARIABLE_PULSE_DEFAULT_DUTY 128u
 #define SYNTH_WAVEFORM_WHITE_NOISE   7u
 #define SYNTH_WAVEFORM_PSG_NOISE     8u
 #define SYNTH_WAVEFORM_PSG_NOISE_SHORT 9u
@@ -36,6 +41,13 @@
 #define SYNTH_ADSR_DECAY_MS       180u
 #define SYNTH_ADSR_SUSTAIN_Q15  22937u // 70% of Q1.15 full scale
 #define SYNTH_ADSR_RELEASE_MS     300u
+
+// Sound effect modulators (pitch slide, envelope end, duty, filter) step every
+// SYNTH_CONTROL_FRAMES rendered frames: 64 frames = 2 ms at 32 kHz, the same
+// as one DMA buffer. A power of two is not required; the render loop only
+// counts.
+#define SYNTH_CONTROL_FRAMES        64u
+#define SYNTH_CONTROL_PERIOD_MS     2u
 
 #define MIDI_PERCUSSION_CHANNEL      9u // MIDI channel 10, zero-based
 #define MIDI_SE_PITCHED_CHANNEL     14u // MIDI channel 15: pitched sound effects

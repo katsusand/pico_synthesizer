@@ -16,6 +16,7 @@
 #include "percussion_samples.h"
 #include "synth_config.h"
 #include "synth_engine.h"
+#include "synth_se.h"
 
 #define MIDI_CHANNEL_COUNT 16u
 #define MIDI_DEFAULT_PITCH_BEND_RANGE_SEMITONES \
@@ -31,6 +32,9 @@
 // voices.
 #define MIDI_YIELD_CC 80u
 #define MIDI_YIELD_THRESHOLD 64u
+// Sound effects may hold at most this many melodic voices in total, and so
+// there are at most this many sound effect instances.
+#define MIDI_SYNTH_SE_MAX_VOICES 2u
 
 typedef struct {
     uint32_t received_bytes;
@@ -47,6 +51,9 @@ typedef struct {
     uint8_t active_note_count;   // logical notes with the key down
     uint8_t logical_note_count;  // all logical notes (held and releasing)
     uint8_t stolen_note_count;   // logical notes without a voice (silent)
+    uint32_t se_played;          // sound effects started
+    uint32_t se_dropped;         // sound effects that got no voice
+    uint8_t active_se_count;     // sound effects playing now
 } midi_status_t;
 
 typedef struct {
@@ -80,6 +87,16 @@ typedef struct {
                    const synth_adsr_t *envelope_state);
     // Stops a voice at once, without a release.
     void (*voice_cut)(void *context, uint8_t voice_index);
+    // Starts one sound effect layer on a voice (see synth_engine_se_start()).
+    void (*se_start)(void *context,
+                     uint8_t voice_index,
+                     const synth_se_layer_t *layer,
+                     int16_t pitch_offset_q8,
+                     uint16_t gain_q15,
+                     uint8_t pan);
+    // True while the voice sounds. A sound effect voice becomes inactive when
+    // its envelope ends.
+    bool (*voice_active)(void *context, uint8_t voice_index);
     void (*percussion_trigger)(void *context,
                                percussion_sound_t sound,
                                uint8_t velocity,
@@ -114,6 +131,26 @@ typedef struct {
     uint8_t note;  // index into notes[] when owner is MIDI_VOICE_NOTE
 } midi_synth_voice_t;
 
+// One layer of a playing sound effect. The voice is reserved from the start;
+// the layer itself starts when its delay has passed.
+typedef struct {
+    int8_t voice;          // reserved voice, -1 when given back (or unused)
+    bool pending;          // waiting for layer2_delay
+    uint32_t delay_frames; // frames left until the start
+    uint16_t gain_q15;
+    synth_se_layer_t layer;
+} midi_synth_se_layer_t;
+
+// A playing sound effect: one or two layers, each on its own voice.
+typedef struct {
+    bool used;
+    uint8_t slot;
+    uint8_t priority;
+    uint32_t age;
+    int16_t pitch_offset_q8;
+    midi_synth_se_layer_t layers[SYNTH_SE_LAYER_COUNT];
+} midi_synth_se_t;
+
 typedef struct {
     midi_synth_output_t output;
     midi_synth_note_t notes[MIDI_SYNTH_LOGICAL_NOTE_COUNT];
@@ -125,6 +162,9 @@ typedef struct {
     uint8_t channel_volume[MIDI_CHANNEL_COUNT];     // CC 7
     uint8_t channel_expression[MIDI_CHANNEL_COUNT]; // CC 11
     uint32_t voice_age;
+    synth_se_bank_t se_bank;  // definitions (kept by midi_synth_reset)
+    midi_synth_se_t se[MIDI_SYNTH_SE_MAX_VOICES];
+    uint32_t se_age;
     midi_status_t status;
 } midi_synth_t;
 
@@ -155,12 +195,25 @@ int midi_synth_reserve_voice(midi_synth_t *synth);
 // reserved.
 void midi_synth_release_voice(midi_synth_t *synth, uint8_t voice);
 
+// Writes bytes of a sound effect definition (packet command 72). Returns
+// false, writing nothing, if slot > 63 or offset + length > 48.
+bool midi_synth_se_define(midi_synth_t *synth,
+                          uint8_t slot,
+                          uint8_t offset,
+                          const uint8_t *data,
+                          uint8_t length);
+
+// Stops every playing sound effect and gives back its voices. Definitions are
+// kept.
+void midi_synth_se_stop_all(midi_synth_t *synth);
+
 // Releases every logical note (the voices are free at once) and stops the
 // percussion voices. Reserved voices are left to their owner.
 void midi_synth_all_notes_off(midi_synth_t *synth);
 
-// all_notes_off(), then every channel setting back to its power-on value.
-// The status counters are kept; reserved voices stay reserved.
+// all_notes_off(), stops the sound effects (their voices go back), then every
+// channel setting back to its power-on value. The status counters and the
+// sound effect definitions are kept.
 void midi_synth_reset(midi_synth_t *synth);
 
 #endif

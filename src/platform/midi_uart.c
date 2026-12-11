@@ -120,6 +120,25 @@ static void output_voice_cut(void *context, uint8_t voice_index) {
     audio_i2s_voice_cut(voice_index);
 }
 
+static void output_se_start(void *context,
+                            uint8_t voice_index,
+                            const synth_se_layer_t *layer,
+                            int16_t pitch_offset_q8,
+                            uint16_t gain_q15,
+                            uint8_t pan) {
+    (void)context;
+    audio_i2s_voice_se_start(voice_index,
+                             layer,
+                             pitch_offset_q8,
+                             gain_q15,
+                             pan);
+}
+
+static bool output_voice_active(void *context, uint8_t voice_index) {
+    (void)context;
+    return audio_i2s_voice_is_active(voice_index);
+}
+
 static void output_set_gain(void *context,
                             uint8_t voice_index,
                             uint16_t gain_q15) {
@@ -161,6 +180,8 @@ static const midi_synth_output_t audio_output = {
     .note_off = output_note_off,
     .resume = output_resume,
     .voice_cut = output_voice_cut,
+    .se_start = output_se_start,
+    .voice_active = output_voice_active,
     .set_gain = output_set_gain,
     .set_pitch_bend = output_set_pitch_bend,
     .percussion_trigger = output_percussion_trigger,
@@ -196,6 +217,19 @@ bool midi_dispatch_packet_data(const uint8_t *data, uint8_t length) {
             midi_parser_init(&parser);
             midi_synth_reset(&synth);
             return true;
+        case CYD_PACKET_CMD_SE_DEFINE:
+            // 72 slot offset bytes... (at least one byte)
+            if (length >= 4u &&
+                midi_synth_se_define(&synth,
+                                     data[1],
+                                     data[2],
+                                     &data[3],
+                                     (uint8_t)(length - 3u))) {
+                ++synth.status.packets;
+                return true;
+            }
+            ++synth.status.packet_errors;
+            return false;
         default:
             ++synth.status.packet_errors;
             return false;

@@ -15,6 +15,7 @@ typedef enum {
     CALL_NOTE_OFF,
     CALL_RESUME,
     CALL_CUT,
+    CALL_SE_START,
     CALL_SET_GAIN,
     CALL_PITCH_BEND,
     CALL_PERCUSSION,
@@ -33,11 +34,14 @@ typedef struct {
     uint8_t range;
     percussion_sound_t sound;
     synth_adsr_t envelope; // for CALL_RESUME
+    synth_se_layer_t layer; // for CALL_SE_START
+    int16_t pitch_offset;   // for CALL_SE_START
 } call_t;
 
 typedef struct {
     call_t calls[128];
     unsigned count;
+    bool voice_playing[SYNTH_VOICE_COUNT]; // what voice_active() answers
 } recorder_t;
 
 static call_t *push(void *context, call_type_t type) {
@@ -48,6 +52,8 @@ static call_t *push(void *context, call_type_t type) {
     call->type = type;
     return call;
 }
+
+static unsigned count_calls(call_type_t type);
 
 static void rec_note_on(void *context, uint8_t voice, uint8_t note,
                         uint8_t velocity, uint8_t pan,
@@ -87,6 +93,23 @@ static void rec_resume(void *context, uint8_t voice, uint8_t note,
 
 static void rec_cut(void *context, uint8_t voice) {
     push(context, CALL_CUT)->voice = voice;
+    ((recorder_t *)context)->voice_playing[voice] = false;
+}
+
+static void rec_se_start(void *context, uint8_t voice,
+                         const synth_se_layer_t *layer, int16_t pitch_offset,
+                         uint16_t gain, uint8_t pan) {
+    call_t *call = push(context, CALL_SE_START);
+    call->voice = voice;
+    call->layer = *layer;
+    call->pitch_offset = pitch_offset;
+    call->gain = gain;
+    call->pan = pan;
+    ((recorder_t *)context)->voice_playing[voice] = true;
+}
+
+static bool rec_voice_active(void *context, uint8_t voice) {
+    return ((recorder_t *)context)->voice_playing[voice];
 }
 
 static void rec_set_gain(void *context, uint8_t voice, uint16_t gain) {
@@ -126,6 +149,8 @@ static void setup(void) {
         .note_off = rec_note_off,
         .resume = rec_resume,
         .voice_cut = rec_cut,
+        .se_start = rec_se_start,
+        .voice_active = rec_voice_active,
         .set_gain = rec_set_gain,
         .set_pitch_bend = rec_pitch_bend,
         .percussion_trigger = rec_percussion,
@@ -352,16 +377,19 @@ static void test_ignored_messages(void) {
     assert(recorder.count == 0u);
 }
 
-// Channels 15 and 16 are sound effect channels (not implemented yet): their
-// notes must not play as melodic notes.
-static void test_sound_effect_channels_are_silent(void) {
+// Channels 15 and 16 are sound effect channels: their notes never play as
+// melodic notes, and Note Off (and Note On with velocity 0) is ignored.
+static void test_sound_effect_channels_are_not_notes(void) {
     setup();
     send(0x9eu, 60u, 100u);
     send(0x9fu, 3u, 100u);
     send(0x8eu, 60u, 0u);
     send(0x8fu, 3u, 0u);
-    assert(recorder.count == 0u);
+    send(0x9fu, 3u, 0u); // velocity 0 = Note Off: ignored
+    assert(count_calls(CALL_NOTE_ON) == 0u);
+    assert(count_calls(CALL_NOTE_OFF) == 0u);
     assert(synth.status.active_note_count == 0u);
+    assert(synth.status.logical_note_count == 0u);
 }
 
 
@@ -647,6 +675,354 @@ static void test_retrigger_of_silent_note(void) {
     assert(synth.status.stolen_note_count == 1u);
 }
 
+// --- Sound effects (recorder) -------------------------------------------------
+
+static void define_se(uint8_t slot, const synth_se_def_t *def) {
+    uint8_t bytes[SYNTH_SE_DEF_SIZE];
+    synth_se_encode(def, bytes);
+    assert(midi_synth_se_define(&synth, slot, 0u, bytes, SYNTH_SE_DEF_SIZE));
+}
+
+// A one-layer effect (wave = tag, so a test can tell which one played).
+static synth_se_def_t one_layer(uint8_t priority, uint8_t tag) {
+    synth_se_def_t def = {.flags = SYNTH_SE_FLAG_LAYER1,
+                          .priority = priority,
+                          .volume = 255u};
+    def.layers[0] = (synth_se_layer_t){.wave = tag, .volume = 255u,
+                                       .attack = 1u, .hold = 4u, .decay = 4u};
+    return def;
+}
+
+static synth_se_def_t two_layers(uint8_t priority, uint8_t delay) {
+    synth_se_def_t def = one_layer(priority, 1u);
+    def.flags |= SYNTH_SE_FLAG_LAYER2;
+    def.layer2_delay = delay;
+    def.layers[1] = def.layers[0];
+    def.layers[1].wave = 2u;
+    return def;
+}
+
+static const call_t *find_call(call_type_t type, unsigned nth) {
+    for (unsigned i = 0u; i < recorder.count; ++i) {
+        if (recorder.calls[i].type == type && nth-- == 0u) {
+            return &recorder.calls[i];
+        }
+    }
+    return NULL;
+}
+
+static unsigned reserved_voices(void) {
+    unsigned count = 0u;
+    for (unsigned i = 0u; i < SYNTH_VOICE_COUNT; ++i) {
+        if (synth.voices[i].owner == MIDI_VOICE_RESERVED) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static void test_se_ch16_starts_on_a_free_voice(void) {
+    setup();
+    const synth_se_def_t def = one_layer(1u, 4u);
+    define_se(10u, &def);
+
+    send(0x9fu, 10u, 100u);
+    assert(count_calls(CALL_SE_START) == 1u);
+    assert(last()->type == CALL_SE_START && last()->voice == 0u);
+    assert(last()->layer.wave == 4u && last()->pitch_offset == 0);
+    assert(last()->pan == 64u);
+    // header 255/255 x layer 255/255 x velocity 100/127 x channel unity
+    assert(last()->gain == (32767u * 100u + 63u) / 127u);
+    assert(synth.voices[0].owner == MIDI_VOICE_RESERVED);
+    assert(synth.status.se_played == 1u);
+    assert(synth.status.active_se_count == 1u);
+    assert(synth.status.note_on_count == 0u);
+
+    // Velocity 0 (Note Off), an undefined slot and a slot above 63 do
+    // nothing and are not drops.
+    const unsigned count = recorder.count;
+    send(0x9fu, 10u, 0u);
+    send(0x8fu, 10u, 64u);
+    send(0x9fu, 50u, 100u);
+    send(0x9fu, 100u, 100u);
+    assert(recorder.count == count);
+    assert(synth.status.se_played == 1u && synth.status.se_dropped == 0u);
+
+    // A finished voice is given back at the next advance.
+    recorder.voice_playing[0] = false;
+    midi_synth_advance(&synth, 64u);
+    assert(synth.voices[0].owner == MIDI_VOICE_FREE);
+    assert(synth.status.active_se_count == 0u);
+}
+
+static void test_se_volume_cc_and_header_gain(void) {
+    setup();
+    synth_se_def_t def = one_layer(1u, 1u);
+    def.volume = 128u;
+    def.layers[0].volume = 64u;
+    define_se(10u, &def);
+
+    send(0xbfu, 7u, 64u);
+    send(0xbfu, 11u, 100u);
+    send(0x9fu, 10u, 127u);
+    const uint32_t channel = (64u * 100u * 32767u + 8064u) / 16129u;
+    uint32_t expected = channel; // velocity 127 = unity
+    expected = (expected * 128u + 127u) / 255u;
+    expected = (expected * 64u + 127u) / 255u;
+    assert(last()->gain == expected);
+
+    // The volume applies to the effects started afterwards.
+    send(0xbfu, 7u, 127u);
+    send(0xbfu, 11u, 127u);
+    send(0x9fu, 10u, 127u);
+    assert(last()->gain > expected);
+    // 71 puts the volume back to its power-on value.
+    send(0xbfu, 7u, 10u);
+    midi_synth_reset(&synth);
+    send(0x9fu, 10u, 127u);
+    assert(last()->gain == (((32767u * 128u + 127u) / 255u) * 64u + 127u) / 255u);
+}
+
+static void test_se_two_layers_delay_and_release(void) {
+    setup();
+    const synth_se_def_t def = two_layers(1u, 5u); // layer 2 after 10 ms
+    define_se(10u, &def);
+
+    send(0x9fu, 10u, 127u);
+    assert(count_calls(CALL_SE_START) == 1u);
+    assert(last()->voice == 0u && last()->layer.wave == 1u);
+    assert(reserved_voices() == 2u); // layer 2's voice is reserved already
+    assert(synth.status.active_se_count == 1u);
+
+    midi_synth_advance(&synth, 319u);
+    assert(count_calls(CALL_SE_START) == 1u);
+    midi_synth_advance(&synth, 1u);
+    assert(count_calls(CALL_SE_START) == 2u);
+    assert(last()->voice == 1u && last()->layer.wave == 2u);
+
+    // Voices are given back one by one as they end; the effect lasts until
+    // the last one.
+    recorder.voice_playing[0] = false;
+    midi_synth_advance(&synth, 64u);
+    assert(synth.voices[0].owner == MIDI_VOICE_FREE);
+    assert(synth.voices[1].owner == MIDI_VOICE_RESERVED);
+    assert(synth.status.active_se_count == 1u);
+    recorder.voice_playing[1] = false;
+    midi_synth_advance(&synth, 64u);
+    assert(reserved_voices() == 0u);
+    assert(synth.status.active_se_count == 0u);
+}
+
+static void test_se_with_one_free_voice_plays_layer_1_only(void) {
+    setup();
+    const synth_se_def_t def = two_layers(1u, 0u);
+    define_se(10u, &def);
+    hold_notes(7u); // one voice left, nothing yieldable
+    send(0x9fu, 10u, 127u);
+    assert(count_calls(CALL_SE_START) == 1u);
+    assert(last()->voice == 7u && last()->layer.wave == 1u);
+    assert(synth.status.se_played == 1u && synth.status.se_dropped == 0u);
+}
+
+static void test_se_dropped_without_voices(void) {
+    setup();
+    const synth_se_def_t def = one_layer(9u, 1u);
+    define_se(10u, &def);
+    hold_notes(8u); // channel 1 does not yield
+    send(0x9fu, 10u, 127u);
+    assert(count_calls(CALL_SE_START) == 0u);
+    assert(count_calls(CALL_CUT) == 0u);
+    assert(synth.status.se_played == 0u && synth.status.se_dropped == 1u);
+    assert(synth.status.active_se_count == 0u);
+    assert(synth.status.stolen_note_count == 0u);
+}
+
+static void test_se_takes_yieldable_notes_and_bgm_resumes(void) {
+    setup();
+    const synth_se_def_t def = one_layer(1u, 1u);
+    define_se(10u, &def);
+    send(0xb0u, MIDI_YIELD_CC, 127u); // channel 1 yields
+    hold_notes(8u);
+
+    send(0x9fu, 10u, 127u);
+    // The oldest note (40) on voice 0 is silenced and kept running silently.
+    assert(count_calls(CALL_CUT) == 1u);
+    assert(find_call(CALL_CUT, 0u)->voice == 0u);
+    assert(last()->type == CALL_SE_START && last()->voice == 0u);
+    assert(synth.status.stolen_note_count == 1u);
+    assert(synth.status.note_on_count == 8u);
+
+    // The effect ends: the note comes back from its envelope position.
+    recorder.voice_playing[0] = false;
+    midi_synth_advance(&synth, 64u);
+    assert(last()->type == CALL_RESUME);
+    assert(last()->voice == 0u && last()->note == 40u);
+    assert(synth.voices[0].owner == MIDI_VOICE_NOTE);
+    assert(synth.status.stolen_note_count == 0u);
+    assert(synth.status.active_se_count == 0u);
+
+    // Note Off of a note stolen by an effect finds the logical note and
+    // never reaches the effect's voice.
+    send(0x9fu, 10u, 127u);
+    assert(reserved_voices() == 1u);
+    const unsigned offs = count_calls(CALL_NOTE_OFF);
+    for (unsigned i = 0u; i < MIDI_SYNTH_LOGICAL_NOTE_COUNT; ++i) {
+        if (synth.notes[i].used && synth.notes[i].voice < 0) {
+            send(0x80u, synth.notes[i].note, 0u);
+            break;
+        }
+    }
+    assert(count_calls(CALL_NOTE_OFF) == offs);
+    assert(reserved_voices() == 1u);
+}
+
+static void test_se_priority_preemption(void) {
+    setup();
+    const synth_se_def_t strong2 = two_layers(5u, 0u);
+    const synth_se_def_t weak2 = two_layers(1u, 0u);
+    const synth_se_def_t mid1 = one_layer(3u, 3u);
+    const synth_se_def_t mid1b = one_layer(3u, 4u);
+    const synth_se_def_t low1 = one_layer(0u, 5u);
+    define_se(10u, &weak2);
+    define_se(11u, &mid1);
+    define_se(12u, &mid1b);
+    define_se(13u, &low1);
+    define_se(14u, &strong2);
+
+    // Two voices are the limit: a stronger effect takes the whole weak one.
+    send(0x9fu, 10u, 127u);
+    assert(reserved_voices() == 2u && synth.status.active_se_count == 1u);
+    send(0x9fu, 11u, 127u);
+    assert(synth.status.active_se_count == 1u);
+    assert(reserved_voices() == 1u); // mid1 uses one voice
+    assert(last()->type == CALL_SE_START && last()->layer.wave == 3u);
+    assert(count_calls(CALL_CUT) == 2u); // both voices of the weak effect
+
+    // A weaker one fits in the second voice next to it.
+    send(0x9fu, 13u, 127u);
+    assert(synth.status.active_se_count == 2u && reserved_voices() == 2u);
+    assert(last()->layer.wave == 5u);
+
+    // Both slots busy: priority 3 beats priority 0 (takes its voice).
+    send(0x9fu, 12u, 127u);
+    assert(synth.status.active_se_count == 2u && reserved_voices() == 2u);
+    assert(last()->layer.wave == 4u);
+    assert(synth.se[0].slot != 13u && synth.se[1].slot != 13u);
+
+    // Tie: the newer wins, the oldest of the equals goes (slot 11).
+    send(0x9fu, 11u, 127u);
+    // slot 11 was already playing: it restarts and the other tie (12) stays.
+    assert(synth.status.active_se_count == 2u);
+    send(0x9fu, 13u, 127u); // priority 0 cannot preempt priority 3
+    assert(synth.status.se_dropped == 1u);
+    assert(synth.status.active_se_count == 2u);
+
+    // Equal priority and a different slot: the older of the two is replaced.
+    const synth_se_def_t mid1c = one_layer(3u, 6u);
+    define_se(15u, &mid1c);
+    unsigned older_slot = synth.se[0].age < synth.se[1].age ? synth.se[0].slot
+                                                            : synth.se[1].slot;
+    send(0x9fu, 15u, 127u);
+    assert(synth.status.active_se_count == 2u);
+    for (unsigned i = 0u; i < MIDI_SYNTH_SE_MAX_VOICES; ++i) {
+        assert(synth.se[i].slot != older_slot);
+    }
+    assert(last()->layer.wave == 6u);
+
+    // A strong two-layer effect takes both (preempting both weaker ones).
+    send(0x9fu, 14u, 127u);
+    assert(synth.status.active_se_count == 1u && reserved_voices() == 2u);
+}
+
+static void test_se_same_slot_restarts_on_its_voices(void) {
+    setup();
+    const synth_se_def_t def = two_layers(1u, 0u);
+    define_se(10u, &def);
+    send(0x9fu, 10u, 127u);
+    const unsigned cuts = count_calls(CALL_CUT);
+    send(0x9fu, 10u, 127u);
+    assert(count_calls(CALL_CUT) == cuts + 2u);
+    assert(count_calls(CALL_SE_START) == 4u);
+    assert(synth.status.active_se_count == 1u);
+    assert(reserved_voices() == 2u);
+    assert(synth.status.se_played == 2u && synth.status.se_dropped == 0u);
+    // The voices carried over: no BGM note was resumed or disturbed.
+    assert(count_calls(CALL_RESUME) == 0u);
+}
+
+static void test_se_pitched_channel_15(void) {
+    setup();
+    synth_se_def_t def = one_layer(1u, 1u);
+    def.layers[0].pitch = 60u * 256u;
+    define_se(10u, &def);
+
+    send(0xceu, 10u, 0u); // Program Change on channel 15 selects the slot
+    send(0x9eu, 72u, 127u);
+    assert(last()->type == CALL_SE_START);
+    assert(last()->pitch_offset == 12 * 256);
+    send(0x9eu, 60u, 127u);
+    assert(last()->pitch_offset == 0);
+    send(0x9eu, 48u, 100u);
+    assert(last()->pitch_offset == -12 * 256);
+    assert(last()->gain == (32767u * 100u + 63u) / 127u);
+
+    // Note Off is ignored; an undefined or out-of-range program plays nothing.
+    const unsigned count = recorder.count;
+    send(0x8eu, 60u, 0u);
+    send(0xceu, 60u, 0u);
+    send(0x9eu, 60u, 127u);
+    send(0xceu, 127u, 0u);
+    send(0x9eu, 60u, 127u);
+    assert(recorder.count == count);
+    assert(count_calls(CALL_NOTE_ON) == 0u);
+}
+
+static void test_se_pcm_only_is_parsed_but_silent(void) {
+    setup();
+    synth_se_def_t def = {.flags = SYNTH_SE_FLAG_PCM, .priority = 1u,
+                          .pcm_id = 3u, .pcm_volume = 200u};
+    define_se(10u, &def);
+    send(0x9fu, 10u, 127u);
+    assert(recorder.count == 0u);
+    assert(synth.status.se_dropped == 0u && synth.status.se_played == 0u);
+}
+
+static void test_se_reset_stops_effects_and_keeps_definitions(void) {
+    setup();
+    const synth_se_def_t def = two_layers(1u, 0u);
+    define_se(10u, &def);
+    send(0x9fu, 10u, 127u);
+    assert(reserved_voices() == 2u);
+    const unsigned cuts = count_calls(CALL_CUT);
+
+    midi_synth_reset(&synth);
+    assert(count_calls(CALL_CUT) == cuts + 2u);
+    assert(reserved_voices() == 0u);
+    assert(synth.status.active_se_count == 0u);
+    assert(synth.status.se_played == 1u); // counters are kept
+
+    // Definitions survived (also the built-in demo of slot 0).
+    synth_se_def_t decoded;
+    assert(synth_se_decode(&synth.se_bank, 10u, &decoded));
+    assert(synth_se_decode(&synth.se_bank, 0u, &decoded));
+    send(0x9fu, 10u, 127u);
+    assert(last()->type == CALL_SE_START);
+}
+
+static void test_se_stop_hands_stolen_note_back(void) {
+    setup();
+    const synth_se_def_t def = one_layer(1u, 1u);
+    define_se(10u, &def);
+    send(0xb0u, MIDI_YIELD_CC, 127u);
+    hold_notes(8u);
+    send(0x9fu, 10u, 127u);
+    assert(synth.status.stolen_note_count == 1u);
+    midi_synth_reset(&synth); // 71 removes the notes too: nothing to resume
+    assert(count_calls(CALL_RESUME) == 0u);
+    assert(synth.status.logical_note_count == 0u);
+    assert(reserved_voices() == 0u);
+}
+
 int main(void) {
     test_note_on_off_allocates_voices();
     test_same_held_note_reuses_its_voice();
@@ -657,7 +1033,7 @@ int main(void) {
     test_program_change();
     test_volume_and_expression();
     test_ignored_messages();
-    test_sound_effect_channels_are_silent();
+    test_sound_effect_channels_are_not_notes();
     test_ninth_note_steals_and_victim_resumes();
     test_resume_uses_current_channel_values();
     test_released_victim_is_not_resumed();
@@ -670,6 +1046,18 @@ int main(void) {
     test_reserve_takes_lowest_priority_yieldable();
     test_cc120_removes_and_cc123_releases_logical_notes();
     test_retrigger_of_silent_note();
+    test_se_ch16_starts_on_a_free_voice();
+    test_se_volume_cc_and_header_gain();
+    test_se_two_layers_delay_and_release();
+    test_se_with_one_free_voice_plays_layer_1_only();
+    test_se_dropped_without_voices();
+    test_se_takes_yieldable_notes_and_bgm_resumes();
+    test_se_priority_preemption();
+    test_se_same_slot_restarts_on_its_voices();
+    test_se_pitched_channel_15();
+    test_se_pcm_only_is_parsed_but_silent();
+    test_se_reset_stops_effects_and_keeps_definitions();
+    test_se_stop_hands_stolen_note_back();
     puts("midi_synth tests passed");
     return 0;
 }

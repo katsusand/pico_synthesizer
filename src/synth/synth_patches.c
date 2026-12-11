@@ -25,10 +25,12 @@ static const synth_patch_t patches[SYNTH_PATCH_COUNT] = {
     PLUCKED(0u),   PLUCKED(1u),   PLUCKED(2u),   PLUCKED(3u),
     PLUCKED(4u),   PLUCKED(5u),   PLUCKED(6u),   PLUCKED(7u),
     PLUCKED(8u),   PLUCKED(9u),
+    // Appended so that the program numbers above never move.
+    SUSTAINED(10u), PLUCKED(10u),
 };
 
-_Static_assert(SYNTH_WAVEFORM_COUNT == 10u,
-               "The patch table lists every waveform twice");
+_Static_assert(SYNTH_WAVEFORM_COUNT == 11u,
+               "The patch table lists waveforms 0..9 twice, then wave 10 twice");
 
 const synth_patch_t *synth_patch_get(uint8_t program) {
     return &patches[program < SYNTH_PATCH_COUNT ? program : 0u];

@@ -49,6 +49,14 @@ void audio_i2s_voice_resume_patch(uint8_t voice_index,
                                   const synth_adsr_t *envelope_state);
 // Stops a voice at once: see synth_engine_voice_cut().
 void audio_i2s_voice_cut(uint8_t voice_index);
+// Starts a sound effect layer: see synth_engine_se_start().
+void audio_i2s_voice_se_start(uint8_t voice_index,
+                              const synth_se_layer_t *layer,
+                              int16_t pitch_offset_q8,
+                              uint16_t gain_q15,
+                              uint8_t pan);
+// True while the voice sounds (a sound effect voice ends by itself).
+bool audio_i2s_voice_is_active(uint8_t voice_index);
 void audio_i2s_voice_set_gain(uint8_t voice_index, uint16_t gain_q15);
 void audio_i2s_voice_note_off(uint8_t voice_index);
 void audio_i2s_voice_set_pitch_bend(uint8_t voice_index,

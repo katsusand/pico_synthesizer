@@ -4,6 +4,9 @@
 #include <stdio.h>
 
 #include "synth_engine.h"
+#include "synth_lpf.h"
+#include "synth_patches.h"
+#include "synth_pitch.h"
 
 #define BLOCK_FRAMES 64u
 
@@ -356,6 +359,435 @@ static void test_resume_with_fade_in(void) {
     assert(engine.voices[0].fade_remaining == 0u);
 }
 
+// --- Sound effect voices ---------------------------------------------------------
+
+// A steady layer: 50% pulse, no modulation, a long hold. Tests change fields.
+static synth_se_layer_t se_layer(void) {
+    return (synth_se_layer_t){.wave = 1u, .volume = 255u,
+                              .pitch = 60u * 256u,
+                              .attack = 0u, .hold = 250u, .decay = 0u};
+}
+
+static void se_start(synth_engine_t *engine, uint8_t voice,
+                     const synth_se_layer_t *layer) {
+    synth_engine_se_start(engine, voice, layer, 0, SYNTH_ADSR_LEVEL_MAX_Q15,
+                          64u);
+}
+
+static void test_se_slide_and_accel_step_every_2ms(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_se_layer_t layer = se_layer();
+    layer.wave = 0u;
+    layer.slide = 100;      // 100/256 semitone per ms
+    layer.slide_accel = 10; // slide grows by 10 each step
+    se_start(&engine, 0u, &layer);
+    const uint32_t base = synth_midi_note_to_phase_increment(60u);
+    assert(engine.voices[0].phase_increment == base);
+
+    // Nothing moves inside a control period, whatever the render call size.
+    for (unsigned i = 0u; i < 63u; ++i) {
+        render_frames(&engine, 1u, NULL, NULL);
+    }
+    assert(engine.voices[0].phase_increment == base);
+    render_frames(&engine, 1u, NULL, NULL);
+    // Step 1: pitch += 2 * 100; step 2: slide is 110, pitch += 2 * 110.
+    assert(engine.voices[0].phase_increment ==
+           synth_pitch_q8_to_phase_increment(60 * 256 + 200));
+    render_frames(&engine, 64u, NULL, NULL);
+    assert(engine.voices[0].phase_increment ==
+           synth_pitch_q8_to_phase_increment(60 * 256 + 200 + 220));
+    render_frames(&engine, 64u, NULL, NULL);
+    assert(engine.voices[0].phase_increment ==
+           synth_pitch_q8_to_phase_increment(60 * 256 + 200 + 220 + 240));
+
+    // A pitch offset and a downward slide that hits the floor.
+    synth_se_layer_t down = se_layer();
+    down.pitch = 256u;
+    down.slide = -200;
+    synth_engine_se_start(&engine, 1u, &down, 12 * 256,
+                          SYNTH_ADSR_LEVEL_MAX_Q15, 64u);
+    assert(engine.voices[1].phase_increment ==
+           synth_midi_note_to_phase_increment(13u));
+    render_frames(&engine, 64u * 20u, NULL, NULL);
+    assert(engine.voices[1].phase_increment ==
+           synth_midi_note_to_phase_increment(0u));
+}
+
+static void test_se_arpeggio_and_repeat(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_se_layer_t layer = se_layer();
+    layer.wave = 0u;
+    layer.arp_step = 7;
+    layer.arp_time = 3u; // 12 ms = 6 control steps
+    se_start(&engine, 0u, &layer);
+    const uint32_t base = synth_midi_note_to_phase_increment(60u);
+    render_frames(&engine, 64u * 5u, NULL, NULL);
+    assert(engine.voices[0].phase_increment == base);
+    render_frames(&engine, 64u, NULL, NULL);
+    assert(engine.voices[0].phase_increment ==
+           synth_midi_note_to_phase_increment(67u));
+    render_frames(&engine, 64u * 20u, NULL, NULL); // once only
+    assert(engine.voices[0].phase_increment ==
+           synth_midi_note_to_phase_increment(67u));
+
+    // Repeat every 20 ms (10 steps) with a slide and an arpeggio after 8 ms.
+    layer.slide = 100;
+    layer.arp_time = 2u; // 4 steps
+    layer.arp_step = 12;
+    layer.repeat = 5u;
+    se_start(&engine, 1u, &layer);
+    render_frames(&engine, 64u * 4u, NULL, NULL);
+    assert(engine.voices[1].phase_increment ==
+           synth_pitch_q8_to_phase_increment(60 * 256 + 800 + 12 * 256));
+    render_frames(&engine, 64u * 5u, NULL, NULL);
+    assert(engine.voices[1].phase_increment ==
+           synth_pitch_q8_to_phase_increment(60 * 256 + 800 + 12 * 256 +
+                                             5 * 200));
+    render_frames(&engine, 64u, NULL, NULL); // step 10: everything resets
+    assert(engine.voices[1].phase_increment == base);
+    render_frames(&engine, 64u * 4u, NULL, NULL); // arpeggio is armed again
+    assert(engine.voices[1].phase_increment ==
+           synth_pitch_q8_to_phase_increment(60 * 256 + 800 + 12 * 256));
+}
+
+static void test_se_vibrato(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_se_layer_t layer = se_layer();
+    layer.wave = 0u;
+    layer.vib_depth = 16u; // 1 semitone
+    layer.vib_rate = 100u; // 25 Hz: a quarter period is 10 ms = 5 steps
+    se_start(&engine, 0u, &layer);
+    const uint32_t base = synth_midi_note_to_phase_increment(60u);
+    assert(engine.voices[0].phase_increment == base);
+    render_frames(&engine, 64u * 5u, NULL, NULL);
+    assert(engine.voices[0].phase_increment ==
+           synth_pitch_q8_to_phase_increment(60 * 256 + 255));
+    render_frames(&engine, 64u * 10u, NULL, NULL); // three quarters
+    assert(engine.voices[0].phase_increment ==
+           synth_pitch_q8_to_phase_increment(60 * 256 - 256));
+    render_frames(&engine, 64u * 5u, NULL, NULL); // a whole period
+    const uint32_t full = engine.voices[0].phase_increment;
+    assert(full >= base - 20000u && full <= base + 20000u);
+}
+
+// Absolute left level of each frame.
+static void render_levels(synth_engine_t *engine, uint32_t count,
+                          int32_t *levels) {
+    uint32_t buffer[BLOCK_FRAMES];
+    uint32_t done = 0u;
+    while (done < count) {
+        const uint32_t n = count - done < BLOCK_FRAMES ? count - done
+                                                        : BLOCK_FRAMES;
+        synth_engine_render(engine, buffer, n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const int32_t l = left_of(buffer[i]);
+            levels[done + i] = l < 0 ? -l : l;
+        }
+        done += n;
+    }
+}
+
+static void test_se_envelope_attack_hold_decay(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_se_layer_t layer = se_layer();
+    layer.pitch = 24u * 256u; // a period longer than the effect: steady sign
+    layer.attack = 1u;        // 32 frames
+    layer.hold = 1u;          // 128 frames
+    layer.decay = 1u;         // 256 frames
+    se_start(&engine, 0u, &layer);
+    assert(synth_engine_voice_active(&engine, 0u));
+
+    int32_t levels[416 + 64];
+    render_levels(&engine, 415u, levels);
+    assert(synth_engine_voice_active(&engine, 0u));
+    render_levels(&engine, 1u, levels + 415);
+    // 32 + 128 + 256 frames, then the voice is inactive.
+    assert(!synth_engine_voice_active(&engine, 0u));
+    assert(synth_engine_active_voice_count(&engine) == 0u);
+    render_levels(&engine, 64u, levels + 416);
+    for (unsigned i = 416u; i < 416u + 64u; ++i) {
+        assert(levels[i] == 0);
+    }
+
+    assert(levels[0] == 0);
+    for (unsigned i = 1u; i < 32u; ++i) {
+        assert(levels[i] >= levels[i - 1u]);
+    }
+    assert(levels[31] < levels[32] && levels[32] > 1500);
+    for (unsigned i = 33u; i < 160u; ++i) {
+        assert(levels[i] == levels[32]);
+    }
+    for (unsigned i = 161u; i < 416u; ++i) {
+        assert(levels[i] <= levels[i - 1u]);
+    }
+    assert(levels[415] < levels[160] / 100 + 3);
+    assert(levels[288] > levels[160] / 3 && levels[288] < levels[160] * 2 / 3);
+
+    // A zero-length envelope ends at once; a missing attack starts at full.
+    synth_se_layer_t none = se_layer();
+    none.hold = 0u;
+    se_start(&engine, 0u, &none);
+    assert(!synth_engine_voice_active(&engine, 0u));
+    synth_se_layer_t no_attack = se_layer();
+    no_attack.hold = 1u;
+    se_start(&engine, 0u, &no_attack);
+    render_levels(&engine, 1u, levels);
+    assert(levels[0] > 1500);
+}
+
+static void test_se_punch(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_se_layer_t layer = se_layer();
+    layer.pitch = 0u; // note 0: half a period (1956 frames) is longer than
+    layer.hold = 10u; // the hold (1280 frames), so the sign stays the same
+    layer.punch = 128u; // 1.5 x at the start of the hold
+    se_start(&engine, 0u, &layer);
+    int32_t levels[1280];
+    render_levels(&engine, 1280u, levels);
+    assert(levels[0] * 10 > levels[1279] * 14 && levels[0] * 10 < levels[1279] * 16);
+    for (unsigned i = 1u; i < 1280u; ++i) {
+        assert(levels[i] <= levels[i - 1u]);
+    }
+    // The extra level is gone at the end of the hold, and the clamp of the
+    // mixer is not needed for the loudest punch.
+    synth_se_layer_t loud = layer;
+    loud.punch = 255u;
+    se_start(&engine, 1u, &loud);
+    synth_engine_voice_cut(&engine, 0u);
+    render_frames(&engine, 1280u, NULL, NULL);
+    assert(engine.clipped_frame_count == 0u);
+}
+
+static void test_se_lpf(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_se_layer_t layer = se_layer();
+    layer.pitch = 69u * 256u;
+    se_start(&engine, 0u, &layer);
+    assert(!engine.voices[0].se_state.lpf_on);
+    uint32_t buffer[512];
+    synth_engine_render(&engine, buffer, 512u);
+    // Bypass: a pulse has exactly two output levels.
+    int16_t first_high = 0;
+    int16_t first_low = 0;
+    unsigned other = 0u;
+    for (unsigned i = 8u; i < 512u; ++i) {
+        const int16_t l = left_of(buffer[i]);
+        if (l > 0 && first_high == 0) first_high = l;
+        if (l < 0 && first_low == 0) first_low = l;
+        if (l != first_high && l != first_low && (first_high != 0) && (first_low != 0)) {
+            ++other;
+        }
+    }
+    assert(first_high > 0 && first_low < 0);
+    // Only the edge samples (the wavetable interpolation) differ.
+    assert(other < 40u);
+
+    // A closed filter rounds the pulse off: lower peak, many more levels.
+    synth_engine_t filtered;
+    synth_engine_init(&filtered);
+    layer.lpf = 20u;
+    se_start(&filtered, 0u, &layer);
+    assert(filtered.voices[0].se_state.lpf_on);
+    uint32_t buffer2[512];
+    synth_engine_render(&filtered, buffer2, 512u);
+    int32_t peak = 0;
+    int32_t peak_bypass = 0;
+    for (unsigned i = 8u; i < 512u; ++i) {
+        const int32_t a = left_of(buffer2[i]);
+        const int32_t b = left_of(buffer[i]);
+        peak = (a < 0 ? -a : a) > peak ? (a < 0 ? -a : a) : peak;
+        peak_bypass = (b < 0 ? -b : b) > peak_bypass ? (b < 0 ? -b : b)
+                                                     : peak_bypass;
+    }
+
+    assert(peak < peak_bypass / 2 && peak > 0);
+
+    // Sweep: the cutoff index moves by lpf_sweep per control step, within
+    // 1..255, and the coefficient follows the table.
+    layer.lpf = 100u;
+    layer.lpf_sweep = -10;
+    se_start(&engine, 1u, &layer);
+    render_frames(&engine, 64u * 3u, NULL, NULL);
+    assert(engine.voices[1].se_state.lpf_index == 70u);
+    assert(engine.voices[1].se_state.lpf_k_q15 == synth_lpf_k_q15[70]);
+    render_frames(&engine, 64u * 20u, NULL, NULL);
+    assert(engine.voices[1].se_state.lpf_index == 1u);
+    assert(synth_lpf_k_q15[1] < synth_lpf_k_q15[255]);
+    for (unsigned i = 2u; i < 256u; ++i) {
+        assert(synth_lpf_k_q15[i] > synth_lpf_k_q15[i - 1u]);
+        assert(synth_lpf_k_q15[i] < 32768u);
+    }
+}
+
+static void test_wave_10_variable_duty(void) {
+    // Duty 128 is the same wave as the 1/2 pulse; 64 is a quarter.
+    synth_engine_t a;
+    synth_engine_t b;
+    synth_engine_init(&a);
+    synth_engine_init(&b);
+    synth_se_layer_t layer = se_layer();
+    layer.wave = 1u;
+    se_start(&a, 0u, &layer);
+    layer.wave = SYNTH_WAVEFORM_VARIABLE_PULSE;
+    layer.duty = 128u;
+    se_start(&b, 0u, &layer);
+    uint32_t buffer_a[256];
+    uint32_t buffer_b[256];
+    synth_engine_render(&a, buffer_a, 256u);
+    synth_engine_render(&b, buffer_b, 256u);
+    for (unsigned i = 0u; i < 256u; ++i) {
+        assert(buffer_a[i] == buffer_b[i]);
+    }
+
+    layer.duty = 64u;
+    se_start(&b, 0u, &layer);
+    unsigned positive = 0u;
+    unsigned total = 0u;
+    uint32_t buffer[64];
+    for (unsigned block = 0u; block < 50u; ++block) {
+        synth_engine_render(&b, buffer, 64u);
+        for (unsigned i = 0u; i < 64u; ++i) {
+            positive += left_of(buffer[i]) > 0 ? 1u : 0u;
+            ++total;
+        }
+    }
+    // The 1/4 pulse is high for a quarter of each period.
+    assert(positive * 100u / total >= 22u && positive * 100u / total <= 28u);
+
+    // Duty sweep per control step, clamped to 1..255.
+    layer.duty = 100u;
+    layer.duty_sweep = 10;
+    se_start(&b, 1u, &layer);
+    render_frames(&b, 64u * 3u, NULL, NULL);
+    assert(b.voices[1].se_state.duty == 130u);
+    assert(b.voices[1].duty_high_length == 130u * 4u);
+    render_frames(&b, 64u * 30u, NULL, NULL);
+    assert(b.voices[1].se_state.duty == 255u);
+
+    // In a melodic patch it plays at 50%, like wave 1.
+    synth_engine_t bgm1;
+    synth_engine_t bgm10;
+    synth_engine_init(&bgm1);
+    synth_engine_init(&bgm10);
+    note_on(&bgm1, 0u, 60u, 100u, 64u, 1u);
+    note_on(&bgm10, 0u, 60u, 100u, 64u, SYNTH_WAVEFORM_VARIABLE_PULSE);
+    synth_engine_render(&bgm1, buffer_a, 256u);
+    synth_engine_render(&bgm10, buffer_b, 256u);
+    for (unsigned i = 0u; i < 256u; ++i) {
+        assert(buffer_a[i] == buffer_b[i]);
+    }
+    assert(synth_patch_get(20u)->waveform == SYNTH_WAVEFORM_VARIABLE_PULSE);
+    assert(synth_patch_get(20u)->sustain_q15 == SYNTH_ADSR_SUSTAIN_Q15);
+    assert(synth_patch_get(21u)->waveform == SYNTH_WAVEFORM_VARIABLE_PULSE);
+    assert(synth_patch_get(21u)->sustain_q15 == 0u);
+    assert(synth_patch_get(10u)->waveform == 0u);
+    assert(synth_patch_get(10u)->sustain_q15 == 0u);
+    assert(synth_patch_get(19u)->waveform == 9u);
+    assert(synth_patch_get(22u) == synth_patch_get(0u));
+}
+
+static void test_se_voice_ignores_midi_voice_commands(void) {
+    synth_engine_t engine;
+    synth_engine_init(&engine);
+    synth_se_layer_t layer = se_layer();
+    layer.hold = 10u;
+    se_start(&engine, 0u, &layer);
+    const uint32_t increment = engine.voices[0].phase_increment;
+    synth_engine_note_off(&engine, 0u);
+    synth_engine_set_voice_gain(&engine, 0u, 100u);
+    synth_engine_set_pitch_bend(&engine, 0u, 8000, 2u);
+    synth_engine_all_notes_off(&engine);
+    render_frames(&engine, 128u, NULL, NULL);
+    assert(synth_engine_voice_active(&engine, 0u));
+    assert(engine.voices[0].phase_increment == increment);
+    assert(engine.voices[0].velocity_gain_q15 == SYNTH_ADSR_LEVEL_MAX_Q15);
+
+    // A cut stops it; a note on the voice afterwards is an ordinary note.
+    synth_engine_voice_cut(&engine, 0u);
+    assert(!synth_engine_voice_active(&engine, 0u));
+    note_on(&engine, 0u, 60u, 100u, 64u, 0u);
+    assert(!engine.voices[0].se);
+    assert(synth_engine_voice_active(&engine, 0u));
+    synth_engine_note_off(&engine, 0u);
+    render_frames(&engine, ms_to_frames(SYNTH_ADSR_RELEASE_MS) + 64u, NULL,
+                  NULL);
+    assert(!synth_engine_voice_active(&engine, 0u));
+    assert(!synth_engine_voice_active(&engine, 200u));
+}
+
+// A fixed set of effects that uses every modulator, rendered in blocks.
+static void se_hash_setup(synth_engine_t *engine) {
+    synth_se_layer_t saw = {.wave = 5u, .volume = 255u, .pitch = 60u * 256u,
+                            .slide = -30, .slide_accel = 1, .vib_depth = 8u,
+                            .vib_rate = 90u, .arp_step = 7, .arp_time = 20u,
+                            .attack = 2u, .hold = 10u, .decay = 30u,
+                            .punch = 100u, .repeat = 40u, .lpf = 150u,
+                            .lpf_sweep = -2};
+    synth_se_layer_t pulse = {.wave = 10u, .volume = 255u,
+                              .pitch = 72u * 256u, .slide = 15,
+                              .duty = 90u, .duty_sweep = 3, .attack = 1u,
+                              .hold = 20u, .decay = 20u};
+    synth_se_layer_t psg = {.wave = 8u, .volume = 255u, .pitch = 48u * 256u,
+                            .slide = 20, .attack = 1u, .hold = 5u,
+                            .decay = 40u};
+    synth_se_layer_t noise = {.wave = 7u, .volume = 255u, .pitch = 60u * 256u,
+                              .attack = 0u, .hold = 4u, .decay = 50u,
+                              .punch = 255u, .lpf = 200u, .lpf_sweep = -1};
+    synth_engine_se_start(engine, 0u, &saw, 0, 30000u, 20u);
+    synth_engine_se_start(engine, 1u, &pulse, 3 * 256, 20000u, 100u);
+    synth_engine_se_start(engine, 3u, &psg, -12 * 256, 25000u, 64u);
+    synth_engine_se_start(engine, 5u, &noise, 0, 32767u, 64u);
+}
+
+static uint64_t hash_frames(uint64_t hash, const uint32_t *buffer,
+                            uint32_t count) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        for (unsigned b = 0u; b < 4u; ++b) {
+            hash ^= (buffer[i] >> (8u * b)) & 0xffu;
+            hash *= 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
+static void test_se_render_is_independent_of_block_size_and_hashed(void) {
+    synth_engine_t engine;
+    synth_engine_t odd;
+    synth_engine_init(&engine);
+    synth_engine_init(&odd);
+    se_hash_setup(&engine);
+    se_hash_setup(&odd);
+
+    uint64_t hash = 1469598103934665603ull;
+    uint64_t odd_hash = 1469598103934665603ull;
+    uint32_t buffer[BLOCK_FRAMES];
+    uint32_t odd_buffer[37];
+    uint32_t odd_done = 0u;
+    const uint32_t total = 300u * BLOCK_FRAMES;
+    for (uint32_t done = 0u; done < total; done += BLOCK_FRAMES) {
+        synth_engine_render(&engine, buffer, BLOCK_FRAMES);
+        hash = hash_frames(hash, buffer, BLOCK_FRAMES);
+    }
+    while (odd_done < total) {
+        const uint32_t n = total - odd_done < 37u ? total - odd_done : 37u;
+        synth_engine_render(&odd, odd_buffer, n);
+        odd_hash = hash_frames(odd_hash, odd_buffer, n);
+        odd_done += n;
+    }
+    assert(hash == odd_hash);
+    assert(engine.clipped_frame_count == 0u);
+    // The effects have all ended (the longest is 9024 + frames) and sounded.
+    assert(synth_engine_active_voice_count(&engine) == 0u);
+    printf("synth_engine se render hash %016llx\n", (unsigned long long)hash);
+    assert(hash == UINT64_C(0x1ca55123ec47b519));
+}
+
 // Guards against unintended changes of the rendered sound. If a change to the
 // sound is intended, update the expected value (and say so in the commit).
 static void test_render_regression(void) {
@@ -400,6 +832,15 @@ int main(void) {
     test_out_of_range_voice_is_ignored();
     test_percussion();
     test_resume_with_fade_in();
+    test_se_slide_and_accel_step_every_2ms();
+    test_se_arpeggio_and_repeat();
+    test_se_vibrato();
+    test_se_envelope_attack_hold_decay();
+    test_se_punch();
+    test_se_lpf();
+    test_wave_10_variable_duty();
+    test_se_voice_ignores_midi_voice_commands();
+    test_se_render_is_independent_of_block_size_and_hashed();
     test_render_regression();
     puts("synth_engine tests passed");
     return 0;

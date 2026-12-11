@@ -215,6 +215,28 @@ void audio_i2s_voice_cut(uint8_t voice_index) {
     restore_interrupts(interrupt_state);
 }
 
+void audio_i2s_voice_se_start(uint8_t voice_index,
+                              const synth_se_layer_t *layer,
+                              int16_t pitch_offset_q8,
+                              uint16_t gain_q15,
+                              uint8_t pan) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    synth_engine_se_start(&engine,
+                          voice_index,
+                          layer,
+                          pitch_offset_q8,
+                          gain_q15,
+                          pan);
+    restore_interrupts(interrupt_state);
+}
+
+bool audio_i2s_voice_is_active(uint8_t voice_index) {
+    const uint32_t interrupt_state = save_and_disable_interrupts();
+    const bool active = synth_engine_voice_active(&engine, voice_index);
+    restore_interrupts(interrupt_state);
+    return active;
+}
+
 void audio_i2s_voice_set_gain(uint8_t voice_index, uint16_t gain_q15) {
     const uint32_t interrupt_state = save_and_disable_interrupts();
     synth_engine_set_voice_gain(&engine, voice_index, gain_q15);
